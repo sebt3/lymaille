@@ -33,7 +33,7 @@ Accepts:
 
 Returns:
   @ToolsetContext::name: le nom du contexte, tel que posé à la construction (`agent-sessions/toolsets#FR-23`).
-  @ToolsetContext::role_references: les couples (nom du rôle, référence) dans l'ordre des liaisons posées, y compris après un aller-retour de sérialisation ; lecture seule à l'usage de l'hôte, qui résout chaque référence (par exemple vers un serveur MCP) sans dépendre de la forme sérialisée (`agent-sessions/toolsets#FR-23`, `AC-22`, `sebt3/lymaille#27`). Rien de ce que rend cet accesseur n'atteint le modèle ni @ResolvedContext (`agent-sessions#CON-3`).
+  @ToolsetContext::role_references: les couples (nom du rôle, référence) triés par nom de rôle, y compris après un aller-retour de sérialisation ; lecture seule à l'usage de l'hôte, qui résout chaque référence (par exemple vers un serveur MCP) sans dépendre de la forme sérialisée (`agent-sessions/toolsets#FR-23`, `AC-22`, `sebt3/lymaille#27`). Rien de ce que rend cet accesseur n'atteint le modèle ni @ResolvedContext (`agent-sessions#CON-3`).
   @ResolvedContext: les paramètres résolus (table ordonnée nom vers valeur) pour chaque toolset et pour le reste, et la liste triée des noms des rôles liés, plus la liste des noms de toolsets de la session, dans l'ordre du contexte. Aucune référence de secret : seuls les noms des rôles sortent.
 
 Raises:
@@ -98,7 +98,7 @@ Scenario: le nom d'un contexte se lit
 Scenario: les liaisons de rôles se lisent
   Given un contexte liant `k8s` à `prod-k8s` et `grafana` à `grafana-prod`
   When role_references est lu sur le contexte puis sur sa relecture sérialisée
-  Then les deux couples sont rendus dans l'ordre des liaisons et @ResolvedContext ne liste toujours que les noms (`agent-sessions/toolsets#AC-22`)
+  Then les deux couples sont rendus triés par nom de rôle et @ResolvedContext ne liste toujours que les noms (`agent-sessions/toolsets#AC-22`)
 
 Scenario: la liste de toolsets garde l'ordre et refuse les doublons
   Given un contexte auquel les toolsets `b`, `a` puis `b` sont ajoutés
@@ -116,7 +116,8 @@ Scenario: un ancien contexte sans liste se relit
   Then la liste est vide et la clé `toolsets` n'est pas écrite
 
 Tasks:
-  [ ] #12 `sebt3/lymaille#27` (lot 0.5.0, `agent-sessions/toolsets#FR-23`, `AC-22`) : test du Scenario « les liaisons de rôles se lisent » d'abord (il échoue depuis l'extérieur du module), puis @ToolsetContext::role_references — aucun changement de sérialisation ni de @ResolvedContext ; la roue de secours actuelle de l'hôte (lire le champ `roles` du JSON) devient inutile.
+  [x] #12 `sebt3/lymaille#27` (lot 0.5.0, `agent-sessions/toolsets#FR-23`, `AC-22`) : test du Scenario « les liaisons de rôles se lisent » d'abord (il échoue depuis l'extérieur du module), puis @ToolsetContext::role_references — couples triés par nom de rôle, stockage @BTreeMap inchangé, aucun changement de sérialisation ni de @ResolvedContext ; la roue de secours actuelle de l'hôte (lire le champ `roles` du JSON) devient inutile. Décision de l'orchestrateur le 2026-12-01 en cours de tâche : « ordre des liaisons » écarté — il aurait fait passer le stockage de @BTreeMap à liste ordonnée, changé l'ordre des clés sérialisées (Must « les tables sont ordonnées ») et le sens de @PartialEq ; l'ordre n'a pas d'usage pour l'hôte qui résout des références.
+      Validé le 2026-12-01 (validator, PASS) : test depuis ./tests/api_accessors.rs, mutants 0 survivant sur la ligne de l'accesseur, sérialisation identique à HEAD, scripts/check complet vert. Lacunes hors périmètre consignées (non tâches, approche XP) : re-liage d'un rôle (dernière référence gagnante) et clés désérialisées dans le désordre ne sont pas testés nommément.
   [x] #11 Lot 0.4.0-D : `with_toolset`, `toolset_names`, `ResolvedContext::toolset_names`, sérialisation et dérivation `ts-rs` (`agent-sessions/toolsets#FR-3`, `FR-25`) ; tests des trois Scenarios ci-dessus, déclaration TypeScript du contexte mise à jour (voir ../ts_contract.sdd #2). Aucune dépendance nouvelle.
       Validé le 2026-11-21 (validator, tranche D groupée) : 4 tests (3 Scenarios + invariant contexte sans toolset), mutants 0 survivant ; note — sous `ts-rs` 12, `serde-compat` rend la clé optionnelle sans `ts(optional)` que la version refuse sur un non-`Option` ; l'instruction #8 sur ce point est dépassée.
   [x] #10 Lot 0.3.1-C (`src/secret.sdd` #3, décision du développeur principal du 2026-11-18) : sous le nouveau contrat du détecteur, `Bearer abc` n'est plus un secret ; dans `credentials_in_url_and_bearer_refused_even_nested`, la valeur imbriquée devient `Bearer` suivi d'un jeton plausible d'au moins 16 caractères (par exemple `Bearer abcdefghijklmnop0123`) : le refus testé ne change pas de sens. Aucun changement de comportement du contexte.

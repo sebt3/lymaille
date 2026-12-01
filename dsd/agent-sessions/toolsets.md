@@ -254,7 +254,7 @@ uniquement) s'appliquent.
 - **AC-21:** Un toolset portant un skill nommé `rhai-pad` est refusé à l'enregistrement avec un message qui nomme la règle du nom
   réservé ; à l'assemblage d'un toolset fautif parvenu par un chemin qui contourne le constructeur (par exemple une désérialisation
   antérieure à la règle), seul ce toolset est en échec, l'autre est présenté et l'outil `skill` de la session se construit.
-- **AC-22:** Un contexte portant deux rôles rend les deux couples (rôle, référence) dans l'ordre des liaisons, y compris après un
+- **AC-22:** Un contexte portant deux rôles rend les deux couples (rôle, référence) triés par nom de rôle, y compris après un
   aller-retour de sérialisation ; le contexte résolu ne porte toujours que les noms des rôles.
 
 ## Réalisation SpecDD

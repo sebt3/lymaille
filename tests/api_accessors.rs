@@ -56,6 +56,44 @@ mod tests {
         );
     }
 
+    // Scenario: les liaisons de rôles se lisent (src/toolsets/toolset_context.sdd)
+    #[test]
+    fn toolset_context_role_references_are_readable() {
+        let context = lymaille::ToolsetContext::new("prod".to_owned(), lymaille::ContextLevel::Shared)
+            .expect("the sample context must build")
+            .with_role("k8s".to_owned(), "prod-k8s".to_owned())
+            .expect("the first role binding is accepted")
+            .with_role("grafana".to_owned(), "grafana-prod".to_owned())
+            .expect("the second role binding is accepted");
+        let text = serde_json::to_string(&context).expect("a context serializes");
+        let back: lymaille::ToolsetContext = serde_json::from_str(&text).expect("a context deserializes");
+        let expected = vec![
+            ("grafana".to_owned(), "grafana-prod".to_owned()),
+            ("k8s".to_owned(), "prod-k8s".to_owned()),
+        ];
+        assert_eq!(
+            context.role_references(),
+            expected,
+            "the pairs (role, reference) come back sorted by role name"
+        );
+        assert_eq!(
+            back.role_references(),
+            expected,
+            "the pairs come back the same after a serialization round trip"
+        );
+        let resolved = back.resolve(Vec::new()).expect("the context resolves");
+        assert_eq!(
+            resolved.roles(),
+            ["grafana".to_owned(), "k8s".to_owned()].as_slice(),
+            "the resolved context still lists only the role names, sorted"
+        );
+        let debug_text = format!("{resolved:?}");
+        assert!(
+            !debug_text.contains("prod-k8s") && !debug_text.contains("grafana-prod"),
+            "no reference reaches the resolved context: {debug_text}"
+        );
+    }
+
     // Scenario: la version minimale se lit (src/toolsets/version.sdd)
     #[test]
     fn type_requirement_minimum_version_is_readable() {

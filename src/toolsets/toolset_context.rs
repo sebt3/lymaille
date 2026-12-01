@@ -271,6 +271,15 @@ impl ToolsetContext {
         &self.toolsets
     }
 
+    /// Returns the role bindings as `(role, reference)` pairs, sorted by role name, including after a serialization
+    /// round trip (`agent-sessions/toolsets#FR-23`, `AC-22`). Read-only, for the host, which resolves each reference
+    /// (to an MCP server for example) without depending on the serialized form. Nothing this returns reaches the
+    /// model or the resolved context (`agent-sessions#CON-3`).
+    #[must_use]
+    pub fn role_references(&self) -> Vec<(String, String)> {
+        self.roles.clone().into_iter().collect()
+    }
+
     /// Resolves the context against the default values declared by the toolsets of the agent, given as
     /// `(toolset, parameter, value)`. For a toolset parameter, the override wins over the context parameter, which wins
     /// over the default. Two defaults for the same toolset and parameter are refused, never settled silently.
