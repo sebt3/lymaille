@@ -17,10 +17,12 @@ pub struct FormatVersion {
 }
 
 impl FormatVersion {
-    /// The format version this library reads and writes. The minor number moved from 0 to 1 in 0.2.0 because the
-    /// history gained the `Discarded` variant (`agent-sessions/session#FR-16`): a state saved in 1.0 reads unchanged,
-    /// and a state holding a discarded message is simply unreadable by 0.1.0, whose serde refuses the unknown variant.
-    pub const CURRENT: Self = Self { major: 1, minor: 1 };
+    /// The format version this library reads and writes. The minor number moved from 1 to 2 in 0.5.0 because the
+    /// messages of the history gained an optional timestamp (`agent-sessions/session#FR-19`): a state saved in 1.0 or
+    /// 1.1 reads unchanged and its messages carry no instant; a 1.2 state marks the field in its version label without
+    /// keeping an earlier version from reading it. Earlier minors: 1.1, the `Discarded` variant
+    /// (`agent-sessions/session#FR-16`).
+    pub const CURRENT: Self = Self { major: 1, minor: 2 };
 
     /// Builds a format version from its major and minor numbers.
     #[must_use]
@@ -67,14 +69,15 @@ impl fmt::Display for FormatVersion {
 #[cfg(test)]
 mod tests {
     use super::FormatVersion;
-    use crate::session::{DiscardCause, History, Message, Reasoning, SessionError};
+    use crate::clock::Timestamp;
+    use crate::session::{DiscardCause, History, Message, SessionError, SessionState};
 
     #[test]
     fn same_version_accepted() {
         assert_eq!(
             FormatVersion::CURRENT,
-            FormatVersion::new(1, 1),
-            "the current format version must be 1.1 since 0.2.0, the discarded message being the minor's change"
+            FormatVersion::new(1, 2),
+            "the current format version must be 1.2 since 0.5.0, the optional message timestamp being the minor's change"
         );
         assert!(
             FormatVersion::CURRENT.check().is_ok(),
@@ -92,12 +95,16 @@ mod tests {
         let saved = r#"[{"role":"user","content":"question"},{"role":"assistant","content":"answer","reasoning":null,"tool_calls":[]}]"#;
         let history: History =
             serde_json::from_str(saved).expect("a history saved in 1.0 must read under the current version");
-        let mut expected = History::new();
-        expected.push(Message::user("question"));
-        expected.push(Message::assistant("answer", None, Vec::new()));
-        assert_eq!(
-            history, expected,
-            "a 1.0 state, which holds no discarded message, must reload unchanged"
+        let messages = history.messages();
+        assert_eq!(messages.len(), 2, "both messages of the 1.0 document must load");
+        assert!(
+            matches!(&messages[0], Message::User { content, at: None } if content == "question"),
+            "the user message must reload unchanged, carrying no instant"
+        );
+        assert!(
+            matches!(&messages[1], Message::Assistant { content, reasoning: None, tool_calls, at: None }
+                if content == "answer" && tool_calls.is_empty()),
+            "the assistant message must reload unchanged, carrying no instant"
         );
     }
 
@@ -107,20 +114,67 @@ mod tests {
         let saved = r#"[{"role":"discarded","cause":"truncated","reasoning":{"emitter":"model-x","text":"a cut thought"}}]"#;
         let history: History = serde_json::from_str(saved)
             .expect("a 1.1 state holding a discarded message must read under the current version");
-        let mut expected = History::new();
-        expected.push(Message::discarded(
-            DiscardCause::Truncated,
-            Some(Reasoning::new("model-x", "a cut thought")),
-        ));
-        assert_eq!(
-            history, expected,
-            "the discarded message must come back equal with its cause and its reasoning"
+        assert!(
+            matches!(history.messages(), [Message::Discarded { cause, reasoning: Some(reasoning), at: None }]
+                if *cause == DiscardCause::Truncated
+                    && reasoning.emitter() == "model-x"
+                    && reasoning.text() == "a cut thought"),
+            "the discarded message must come back equal with its cause and its reasoning, carrying no instant"
         );
         let json = serde_json::to_string(&history).expect("the state re-serializes");
         let back: History = serde_json::from_str(&json).expect("the re-serialized state reads back");
         assert_eq!(
-            back, expected,
+            back, history,
             "the 1.1 state must be identical after a round trip"
+        );
+    }
+
+    // Tâche #4 : un état 1.1 sans horodatage est accepté et ses messages restent sans instant.
+    #[test]
+    fn a_state_in_1_1_without_timestamps_is_accepted_and_keeps_no_instant() {
+        let text = serde_json::json!({
+            "id": "s-1",
+            "agent": {"name": "main-agent", "fingerprint": "sha-1"},
+            "format": {"major": 1, "minor": 1},
+            "history": [
+                {"role": "user", "content": "question"},
+                {"role": "assistant", "content": "answer", "reasoning": null, "tool_calls": []},
+            ],
+        })
+        .to_string();
+        let state = SessionState::from_json(&text).expect("a format 1.1 state must be accepted under 1.2");
+        assert!(
+            state
+                .history()
+                .messages()
+                .iter()
+                .all(|message| message.at().is_none()),
+            "the messages of a 1.1 state must carry no instant"
+        );
+    }
+
+    // Tâche #4 : un état 1.2 horodaté fait l'aller-retour.
+    #[test]
+    fn a_state_in_1_2_with_timestamps_round_trips() {
+        let text = serde_json::json!({
+            "id": "s-1",
+            "agent": {"name": "main-agent", "fingerprint": "sha-1"},
+            "format": {"major": 1, "minor": 2},
+            "history": [
+                {"role": "user", "content": "question", "at": 10},
+                {"role": "assistant", "content": "answer", "reasoning": null, "tool_calls": [], "at": 20},
+            ],
+        })
+        .to_string();
+        let state = SessionState::from_json(&text).expect("a format 1.2 state must load");
+        let saved = state.to_json().expect("the state re-serializes");
+        let back = SessionState::from_json(&saved).expect("the saved state reads back");
+        assert_eq!(back, state, "the 1.2 state must be identical after a round trip");
+        let instants: Vec<Option<Timestamp>> = back.history().messages().iter().map(Message::at).collect();
+        assert_eq!(
+            instants,
+            vec![Some(Timestamp::from_millis(10)), Some(Timestamp::from_millis(20)),],
+            "the round trip must keep the instant of each message"
         );
     }
 

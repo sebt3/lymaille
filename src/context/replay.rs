@@ -43,22 +43,25 @@ pub fn replayed_reasoning(messages: &[Message], mode: ReplayMode) -> Vec<Option<
 #[cfg(test)]
 mod tests {
     use super::{ReplayMode, replayed_reasoning};
+    use crate::clock::Timestamp;
     use crate::session::{DiscardCause, History, Message, Reasoning};
 
     /// A history where a `Discarded` message follows the assistant message of the current turn, both carrying reasoning
     /// with an emitter.
     fn history_with_a_discarded_message() -> History {
         let mut history = History::new();
-        history.push(Message::user("question"));
-        history.push(Message::assistant(
-            "answer",
-            Some(Reasoning::new("provider-a", "kept")),
-            Vec::new(),
-        ));
-        history.push(Message::discarded(
-            DiscardCause::Empty,
-            Some(Reasoning::new("provider-a", "never replayed")),
-        ));
+        history.push(Message::user("question"), Timestamp::from_millis(1));
+        history.push(
+            Message::assistant("answer", Some(Reasoning::new("provider-a", "kept")), Vec::new()),
+            Timestamp::from_millis(1),
+        );
+        history.push(
+            Message::discarded(
+                DiscardCause::Empty,
+                Some(Reasoning::new("provider-a", "never replayed")),
+            ),
+            Timestamp::from_millis(1),
+        );
         history
     }
 
@@ -73,12 +76,15 @@ mod tests {
     #[test]
     fn none_stores_but_does_not_replay() {
         let mut history = History::new();
-        history.push(Message::user("question"));
-        history.push(Message::assistant(
-            "answer",
-            Some(Reasoning::new("provider-a", "thinking")),
-            Vec::new(),
-        ));
+        history.push(Message::user("question"), Timestamp::from_millis(1));
+        history.push(
+            Message::assistant(
+                "answer",
+                Some(Reasoning::new("provider-a", "thinking")),
+                Vec::new(),
+            ),
+            Timestamp::from_millis(1),
+        );
         let replayed = replayed_reasoning(history.messages(), ReplayMode::None);
         assert!(
             replayed.iter().all(Option::is_none),
@@ -99,23 +105,20 @@ mod tests {
     #[test]
     fn all_turns_replays_everything() {
         let mut history = History::new();
-        history.push(Message::user("first"));
-        history.push(Message::assistant(
-            "a1",
-            Some(Reasoning::new("provider-a", "r1")),
-            Vec::new(),
-        ));
-        history.push(Message::assistant(
-            "a2",
-            Some(Reasoning::new("provider-a", "r2")),
-            Vec::new(),
-        ));
-        history.push(Message::user("second"));
-        history.push(Message::assistant(
-            "a3",
-            Some(Reasoning::new("provider-a", "r3")),
-            Vec::new(),
-        ));
+        history.push(Message::user("first"), Timestamp::from_millis(1));
+        history.push(
+            Message::assistant("a1", Some(Reasoning::new("provider-a", "r1")), Vec::new()),
+            Timestamp::from_millis(1),
+        );
+        history.push(
+            Message::assistant("a2", Some(Reasoning::new("provider-a", "r2")), Vec::new()),
+            Timestamp::from_millis(1),
+        );
+        history.push(Message::user("second"), Timestamp::from_millis(1));
+        history.push(
+            Message::assistant("a3", Some(Reasoning::new("provider-a", "r3")), Vec::new()),
+            Timestamp::from_millis(1),
+        );
         let replayed = replayed_reasoning(history.messages(), ReplayMode::AllTurns);
         assert_eq!(
             replayed.len(),
@@ -128,18 +131,16 @@ mod tests {
     #[test]
     fn intra_turn_replays_the_current_turn_only() {
         let mut history = History::new();
-        history.push(Message::user("first"));
-        history.push(Message::assistant(
-            "before",
-            Some(Reasoning::new("provider-a", "before")),
-            Vec::new(),
-        ));
-        history.push(Message::user("second"));
-        history.push(Message::assistant(
-            "after",
-            Some(Reasoning::new("provider-a", "after")),
-            Vec::new(),
-        ));
+        history.push(Message::user("first"), Timestamp::from_millis(1));
+        history.push(
+            Message::assistant("before", Some(Reasoning::new("provider-a", "before")), Vec::new()),
+            Timestamp::from_millis(1),
+        );
+        history.push(Message::user("second"), Timestamp::from_millis(1));
+        history.push(
+            Message::assistant("after", Some(Reasoning::new("provider-a", "after")), Vec::new()),
+            Timestamp::from_millis(1),
+        );
         let replayed = replayed_reasoning(history.messages(), ReplayMode::IntraTurn);
         assert_eq!(texts(&replayed), vec!["after"]);
     }
@@ -147,16 +148,14 @@ mod tests {
     #[test]
     fn intra_turn_without_user_message_replays_every_message() {
         let mut history = History::new();
-        history.push(Message::assistant(
-            "a1",
-            Some(Reasoning::new("provider-a", "r1")),
-            Vec::new(),
-        ));
-        history.push(Message::assistant(
-            "a2",
-            Some(Reasoning::new("provider-a", "r2")),
-            Vec::new(),
-        ));
+        history.push(
+            Message::assistant("a1", Some(Reasoning::new("provider-a", "r1")), Vec::new()),
+            Timestamp::from_millis(1),
+        );
+        history.push(
+            Message::assistant("a2", Some(Reasoning::new("provider-a", "r2")), Vec::new()),
+            Timestamp::from_millis(1),
+        );
         let replayed = replayed_reasoning(history.messages(), ReplayMode::IntraTurn);
         assert_eq!(
             texts(&replayed),
@@ -168,12 +167,11 @@ mod tests {
     #[test]
     fn reasoning_without_emitter_is_not_replayed() {
         let mut history = History::new();
-        history.push(Message::user("question"));
-        history.push(Message::assistant(
-            "answer",
-            Some(Reasoning::new("", "orphan")),
-            Vec::new(),
-        ));
+        history.push(Message::user("question"), Timestamp::from_millis(1));
+        history.push(
+            Message::assistant("answer", Some(Reasoning::new("", "orphan")), Vec::new()),
+            Timestamp::from_millis(1),
+        );
         let replayed = replayed_reasoning(history.messages(), ReplayMode::AllTurns);
         assert!(
             replayed.iter().all(Option::is_none),

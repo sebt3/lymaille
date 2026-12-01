@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{BoundaryKind, SessionError, SessionResult};
+use crate::clock::Timestamp;
 
 /// Reasoning produced by the model, with the identifier of the provider or model that alone can replay it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +91,10 @@ pub enum DiscardCause {
 }
 
 /// One message of the history. Contents are kept as received or produced, never rewritten.
+///
+/// Each variant carries an optional instant, set by the adding APIs and read by [`Message::at`]
+/// (`agent-sessions/session#FR-19`): an instant is not message content, and consumers that build a request, replay
+/// reasoning or estimate tokens ignore it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -98,11 +103,17 @@ pub enum Message {
     System {
         /// The text of the message.
         content: String,
+        /// The instant of the message's addition, when an adding api set one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<Timestamp>,
     },
     /// A message from the user.
     User {
         /// The text of the message.
         content: String,
+        /// The instant of the message's addition, when an adding api set one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<Timestamp>,
     },
     /// A message from the assistant: text, optional reasoning, and the tool calls it made.
     Assistant {
@@ -112,6 +123,9 @@ pub enum Message {
         reasoning: Option<Reasoning>,
         /// The tool calls made by the message, in order.
         tool_calls: Vec<ToolCall>,
+        /// The instant of the message's addition, when an adding api set one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<Timestamp>,
     },
     /// The result of a tool call, as the model received it.
     ToolResult {
@@ -123,11 +137,17 @@ pub enum Message {
         content: String,
         /// Length in characters of the output before truncation, when it was truncated.
         original_chars: Option<u64>,
+        /// The instant of the message's addition, when an adding api set one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<Timestamp>,
     },
     /// A segment boundary: start, compaction or restore.
     Boundary {
         /// Why the segment starts.
         kind: BoundaryKind,
+        /// The instant of the message's addition, when an adding api set one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<Timestamp>,
     },
     /// A response the turn loop discarded, kept for audit and diagnosis only
     /// (`agent-sessions/session#FR-16`). Never part of the conversation the model produced: it carries
@@ -137,6 +157,9 @@ pub enum Message {
         cause: DiscardCause,
         /// The reasoning produced until the response was discarded, when there is one.
         reasoning: Option<Reasoning>,
+        /// The instant of the message's addition, when an adding api set one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<Timestamp>,
     },
 }
 
@@ -146,6 +169,7 @@ impl Message {
     pub fn system<C: Into<String>>(content: C) -> Self {
         Self::System {
             content: content.into(),
+            at: None,
         }
     }
 
@@ -154,6 +178,7 @@ impl Message {
     pub fn user<C: Into<String>>(content: C) -> Self {
         Self::User {
             content: content.into(),
+            at: None,
         }
     }
 
@@ -168,6 +193,7 @@ impl Message {
             content: content.into(),
             reasoning,
             tool_calls,
+            at: None,
         }
     }
 
@@ -185,20 +211,52 @@ impl Message {
             tool: tool.into(),
             content: content.into(),
             original_chars,
+            at: None,
         }
     }
 
     /// Builds a segment boundary.
     #[must_use]
     pub const fn boundary(kind: BoundaryKind) -> Self {
-        Self::Boundary { kind }
+        Self::Boundary { kind, at: None }
     }
 
     /// Builds a discarded message from its cause and the reasoning it produced, when there is one
     /// (`agent-sessions/session#FR-16`).
     #[must_use]
     pub const fn discarded(cause: DiscardCause, reasoning: Option<Reasoning>) -> Self {
-        Self::Discarded { cause, reasoning }
+        Self::Discarded {
+            cause,
+            reasoning,
+            at: None,
+        }
+    }
+
+    /// Returns the instant the adding api set for this message, when it set one
+    /// (`agent-sessions/session#FR-19`). Reading only: the adding APIs of [`History`] are the only writers.
+    #[must_use]
+    pub const fn at(&self) -> Option<Timestamp> {
+        match self {
+            Self::System { at, .. }
+            | Self::User { at, .. }
+            | Self::Assistant { at, .. }
+            | Self::ToolResult { at, .. }
+            | Self::Boundary { at, .. }
+            | Self::Discarded { at, .. } => *at,
+        }
+    }
+}
+
+/// Sets the instant of a message on its way into the history: the adding APIs are the only writers of the field
+/// (`agent-sessions/session#FR-19`).
+const fn stamp(message: &mut Message, at: Timestamp) {
+    match message {
+        Message::System { at: instant, .. }
+        | Message::User { at: instant, .. }
+        | Message::Assistant { at: instant, .. }
+        | Message::ToolResult { at: instant, .. }
+        | Message::Boundary { at: instant, .. }
+        | Message::Discarded { at: instant, .. } => *instant = Some(at),
     }
 }
 
@@ -217,22 +275,28 @@ impl History {
         Self { messages: Vec::new() }
     }
 
-    /// Appends a message. Nothing already in the history is changed.
-    pub fn push(&mut self, message: Message) {
+    /// Appends a message, stamped with the `at` instant of its addition (`agent-sessions/session#FR-19`).
+    /// Nothing already in the history is changed.
+    pub fn push(&mut self, message: Message, at: Timestamp) {
+        let mut message = message;
+        stamp(&mut message, at);
         self.messages.push(message);
     }
 
-    /// Appends a user message received during a turn. It is refused, and nothing is appended, while a tool call waits
+    /// Appends a user message received during a turn, stamped with the `at` instant of its addition. It is refused, and
+    /// nothing is appended, while a tool call waits
     /// for its result: the turn retries after the results (`agent-sessions/session#FR-14`).
     ///
     /// # Errors
     ///
     /// Returns [`SessionError::PendingToolCall`] when some tool call has no result yet.
-    pub fn push_user_during_turn<C: Into<String>>(&mut self, content: C) -> SessionResult<()> {
+    pub fn push_user_during_turn<C: Into<String>>(&mut self, content: C, at: Timestamp) -> SessionResult<()> {
         if !self.pending_tool_calls().is_empty() {
             return Err(SessionError::PendingToolCall);
         }
-        self.messages.push(Message::user(content));
+        let mut message = Message::user(content);
+        stamp(&mut message, at);
+        self.messages.push(message);
         Ok(())
     }
 
@@ -264,7 +328,7 @@ impl History {
 mod tests {
     use serde_json::json;
 
-    use super::{DiscardCause, History, Message, Reasoning, ToolCall};
+    use super::{DiscardCause, History, Message, Reasoning, Timestamp, ToolCall};
     use crate::session::{SessionError, SessionResult};
 
     fn read_file_call(id: &str) -> ToolCall {
@@ -274,18 +338,19 @@ mod tests {
     #[test]
     fn messages_keep_their_order_and_content() {
         let mut history = History::new();
-        history.push(Message::user("summarize the notes"));
-        history.push(Message::assistant(
-            "I read the file first.",
-            Some(Reasoning::new("model-x/replay", "the user wants a summary")),
-            vec![read_file_call("call-1")],
-        ));
-        history.push(Message::tool_result(
-            "call-1",
-            "read_file",
-            "# Notes\nbuy milk",
-            None,
-        ));
+        history.push(Message::user("summarize the notes"), Timestamp::from_millis(1));
+        history.push(
+            Message::assistant(
+                "I read the file first.",
+                Some(Reasoning::new("model-x/replay", "the user wants a summary")),
+                vec![read_file_call("call-1")],
+            ),
+            Timestamp::from_millis(2),
+        );
+        history.push(
+            Message::tool_result("call-1", "read_file", "# Notes\nbuy milk", None),
+            Timestamp::from_millis(3),
+        );
 
         let json = serde_json::to_string(&history).expect("a history serializes");
         let back: History = serde_json::from_str(&json).expect("a serialized history deserializes");
@@ -294,9 +359,8 @@ mod tests {
         let [user, assistant, result] = back.messages() else {
             panic!("the history must hold its three messages in order");
         };
-        assert_eq!(
-            user,
-            &Message::user("summarize the notes"),
+        assert!(
+            matches!(user, Message::User { content, .. } if content == "summarize the notes"),
             "the user message must come first and be unchanged"
         );
         let Message::Assistant {
@@ -328,10 +392,14 @@ mod tests {
     #[test]
     fn user_message_waits_for_tool_results() {
         let mut history = History::new();
-        history.push(Message::assistant("", None, vec![read_file_call("call-1")]));
+        history.push(
+            Message::assistant("", None, vec![read_file_call("call-1")]),
+            Timestamp::from_millis(1),
+        );
         let before = history.clone();
 
-        let result: SessionResult<()> = history.push_user_during_turn("and also this");
+        let result: SessionResult<()> =
+            history.push_user_during_turn("and also this", Timestamp::from_millis(2));
 
         assert!(
             matches!(result, Err(SessionError::PendingToolCall)),
@@ -346,32 +414,44 @@ mod tests {
     #[test]
     fn user_message_accepted_after_the_result() {
         let mut history = History::new();
-        history.push(Message::assistant("", None, vec![read_file_call("call-1")]));
-        history.push(Message::tool_result("call-1", "read_file", "content", None));
+        history.push(
+            Message::assistant("", None, vec![read_file_call("call-1")]),
+            Timestamp::from_millis(1),
+        );
+        history.push(
+            Message::tool_result("call-1", "read_file", "content", None),
+            Timestamp::from_millis(2),
+        );
 
-        let result = history.push_user_during_turn("and also this");
+        let result = history.push_user_during_turn("and also this", Timestamp::from_millis(3));
 
         assert!(
             result.is_ok(),
             "a user message once every tool call has its result must be accepted"
         );
         let last = history.messages().last();
-        assert_eq!(
-            last,
-            Some(&Message::user("and also this")),
-            "the accepted user message must be appended after the result"
+        assert!(
+            matches!(last, Some(Message::User { content, at })
+                if content == "and also this" && *at == Some(Timestamp::from_millis(3))),
+            "the accepted user message must be appended after the result, with the instant of its addition"
         );
     }
 
     #[test]
     fn pending_calls_derive_from_messages() {
         let mut history = History::new();
-        history.push(Message::assistant(
-            "two reads",
-            None,
-            vec![read_file_call("call-1"), read_file_call("call-2")],
-        ));
-        history.push(Message::tool_result("call-1", "read_file", "content", None));
+        history.push(
+            Message::assistant(
+                "two reads",
+                None,
+                vec![read_file_call("call-1"), read_file_call("call-2")],
+            ),
+            Timestamp::from_millis(1),
+        );
+        history.push(
+            Message::tool_result("call-1", "read_file", "content", None),
+            Timestamp::from_millis(2),
+        );
 
         assert_eq!(
             history.pending_tool_calls(),
@@ -391,10 +471,16 @@ mod tests {
     #[test]
     fn a_result_with_an_unknown_call_changes_nothing() {
         let mut history = History::new();
-        history.push(Message::assistant("", None, vec![read_file_call("c1")]));
+        history.push(
+            Message::assistant("", None, vec![read_file_call("c1")]),
+            Timestamp::from_millis(1),
+        );
         let before = history.messages().len();
 
-        history.push(Message::tool_result("c9", "read_file", "content", None));
+        history.push(
+            Message::tool_result("c9", "read_file", "content", None),
+            Timestamp::from_millis(2),
+        );
 
         assert_eq!(
             history.messages().len(),
@@ -412,11 +498,17 @@ mod tests {
     #[test]
     fn a_discarded_message_keeps_its_reasoning_and_stays_neutral() {
         let mut history = History::new();
-        history.push(Message::assistant("", None, vec![read_file_call("call-1")]));
-        history.push(Message::discarded(
-            DiscardCause::Truncated,
-            Some(Reasoning::new("model-x/replay", "a thought cut by the limit")),
-        ));
+        history.push(
+            Message::assistant("", None, vec![read_file_call("call-1")]),
+            Timestamp::from_millis(1),
+        );
+        history.push(
+            Message::discarded(
+                DiscardCause::Truncated,
+                Some(Reasoning::new("model-x/replay", "a thought cut by the limit")),
+            ),
+            Timestamp::from_millis(2),
+        );
 
         assert_eq!(
             history.pending_tool_calls(),
@@ -436,6 +528,7 @@ mod tests {
         let Some(Message::Discarded {
             cause,
             reasoning: Some(reasoning),
+            ..
         }) = last
         else {
             panic!("the discarded message must come back with its cause and its reasoning");
@@ -462,15 +555,61 @@ mod tests {
         );
     }
 
+    // Scenario: l'instant d'ajout est conservé
+    #[test]
+    fn the_addition_timestamp_is_kept() {
+        let mut history = History::new();
+        history.push(Message::user("question"), Timestamp::from_millis(10));
+        history.push(
+            Message::assistant("answer", None, Vec::new()),
+            Timestamp::from_millis(20),
+        );
+        history.push(
+            Message::tool_result("call-1", "read_file", "content", None),
+            Timestamp::from_millis(30),
+        );
+
+        let json = serde_json::to_string(&history).expect("a history serializes");
+        let back: History = serde_json::from_str(&json).expect("a serialized history deserializes");
+
+        let instants: Vec<Option<Timestamp>> = back.messages().iter().map(Message::at).collect();
+        assert_eq!(
+            instants,
+            vec![
+                Some(Timestamp::from_millis(10)),
+                Some(Timestamp::from_millis(20)),
+                Some(Timestamp::from_millis(30)),
+            ],
+            "each message must carry the instant given to the adding api, in the order they were added"
+        );
+    }
+
+    // Scenario: un historique sans horodatage se relit
+    #[test]
+    fn a_history_written_without_timestamps_reads_back() {
+        let saved = r#"[{"role":"user","content":"question"},{"role":"assistant","content":"answer","reasoning":null,"tool_calls":[]}]"#;
+        let history: History = serde_json::from_str(saved)
+            .expect("a history written before timestamps must read under the current version");
+
+        assert!(
+            history.messages().iter().all(|message| message.at().is_none()),
+            "no message of a history written before timestamps may carry an instant"
+        );
+
+        let json = serde_json::to_string(&history).expect("the reread history serializes");
+        assert!(
+            !json.contains("\"at\""),
+            "no instant may be written where none was read, got {json}"
+        );
+    }
+
     #[test]
     fn truncated_output_keeps_the_original_size() {
         let mut history = History::new();
-        history.push(Message::tool_result(
-            "call-1",
-            "rhai_pad",
-            "first 1000 characters...",
-            Some(5000),
-        ));
+        history.push(
+            Message::tool_result("call-1", "rhai_pad", "first 1000 characters...", Some(5000)),
+            Timestamp::from_millis(1),
+        );
 
         let json = serde_json::to_string(&history).expect("a history serializes");
         let back: History = serde_json::from_str(&json).expect("a serialized history deserializes");

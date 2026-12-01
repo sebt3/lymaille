@@ -307,8 +307,8 @@ fn convert_message(
     model: &str,
 ) -> Result<Option<RigMessage>, InferenceError> {
     Ok(match message {
-        Message::System { content } => Some(RigMessage::system(content.as_str())),
-        Message::User { content } => Some(RigMessage::user(content.as_str())),
+        Message::System { content, .. } => Some(RigMessage::system(content.as_str())),
+        Message::User { content, .. } => Some(RigMessage::user(content.as_str())),
         Message::Assistant {
             content, tool_calls, ..
         } => convert_assistant(content, tool_calls, reasoning, model)?,
@@ -749,6 +749,7 @@ mod tests {
             content,
             reasoning,
             tool_calls,
+            ..
         } = response.message()
         else {
             panic!("an assistant message was expected");

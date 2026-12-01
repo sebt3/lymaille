@@ -448,9 +448,9 @@ fn chars_of(text: &str) -> u64 {
 /// Number of characters a message adds to a request: its text, and the name and arguments of its tool calls.
 fn message_chars(message: &Message) -> u64 {
     match message {
-        Message::System { content } | Message::User { content } | Message::ToolResult { content, .. } => {
-            chars_of(content)
-        }
+        Message::System { content, .. }
+        | Message::User { content, .. }
+        | Message::ToolResult { content, .. } => chars_of(content),
         Message::Assistant {
             content, tool_calls, ..
         } => tool_calls.iter().fold(chars_of(content), |total, call| {
@@ -487,6 +487,30 @@ fn segment_messages(history: &History) -> &[Message] {
         .rposition(|message| matches!(message, Message::Boundary { .. }))
         .map_or(0, |boundary| boundary.saturating_add(1));
     messages.get(start..).unwrap_or_default()
+}
+
+/// The same message without its addition instant. The instant is not message content: it never enters a request to
+/// the model (`agent-sessions/session#FR-19`).
+fn without_instant(message: &Message) -> Message {
+    match message {
+        Message::System { content, .. } => Message::system(content),
+        Message::User { content, .. } => Message::user(content),
+        Message::Assistant {
+            content,
+            reasoning,
+            tool_calls,
+            ..
+        } => Message::assistant(content, reasoning.clone(), tool_calls.clone()),
+        Message::ToolResult {
+            call_id,
+            tool,
+            content,
+            original_chars,
+            ..
+        } => Message::tool_result(call_id, tool, content, *original_chars),
+        Message::Boundary { kind, .. } => Message::boundary(*kind),
+        Message::Discarded { cause, reasoning, .. } => Message::discarded(*cause, reasoning.clone()),
+    }
 }
 
 /// Whole milliseconds of `duration`, saturating.
@@ -757,7 +781,8 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         if due && let Some(finish) = self.compact(run).await {
             return Ok(Some(finish));
         }
-        self.state.push_message(Message::user(text));
+        self.state
+            .push_message(Message::user(text), self.config.clock.now());
         self.tokens.added(message);
         self.drain_inbox()?;
         Ok(None)
@@ -767,7 +792,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
     fn drain_inbox(&mut self) -> SessionResult<()> {
         for text in self.inbox.drain() {
             let tokens = self.tokens.estimate(chars_of(&text));
-            self.state.push_user_during_turn(text)?;
+            self.state.push_user_during_turn(text, self.config.clock.now())?;
             self.tokens.added(tokens);
         }
         Ok(())
@@ -821,7 +846,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             Some(Ok(messages)) => {
                 let chars = context_chars(&self.context).saturating_add(messages_chars(&messages));
                 for message in messages {
-                    self.state.push_message(message);
+                    self.state.push_message(message, self.config.clock.now());
                 }
                 self.state.push_segment(Segment::new(
                     BoundaryKind::Compaction,
@@ -847,7 +872,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         let messages: Vec<Message> = segment_messages(self.state.history())
             .iter()
             .filter(|message| !matches!(message, Message::Discarded { .. }))
-            .cloned()
+            .map(without_instant)
             .collect();
         let reasoning = replayed_reasoning(&messages, self.profile.replay())
             .into_iter()
@@ -999,7 +1024,8 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
     fn push_discarded(&mut self, cause: DiscardCause, reasoning: Option<&Reasoning>) {
         let masked = reasoning
             .map(|thought| Reasoning::new(thought.emitter(), self.config.redactor.redact(thought.text())));
-        self.state.push_message(Message::discarded(cause, masked));
+        self.state
+            .push_message(Message::discarded(cause, masked), self.config.clock.now());
     }
 
     /// Appends the response to the history, then runs its tool calls. `Some` when the turn ends.
@@ -1012,6 +1038,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             content,
             reasoning,
             tool_calls,
+            ..
         } = response.message()
         else {
             return Ok(Some(Finish::failed()));
@@ -1036,7 +1063,8 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             if will_retry {
                 run.empty_retry = true;
                 let reminder = self.tokens.estimate(chars_of(EMPTY_REMINDER));
-                self.state.push_message(Message::user(EMPTY_REMINDER));
+                self.state
+                    .push_message(Message::user(EMPTY_REMINDER), self.config.clock.now());
                 self.tokens.added(reminder);
                 return Ok(None);
             }
@@ -1049,7 +1077,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         let message = self.mask_message(content, reasoning.as_ref(), tool_calls);
         self.tokens.added(self.tokens.estimate(message_chars(&message)));
         let masked_content = self.config.redactor.redact(content);
-        self.state.push_message(message);
+        self.state.push_message(message, self.config.clock.now());
         if tool_calls.is_empty() {
             return Ok(Some(Finish::valid(masked_content)));
         }
@@ -1079,7 +1107,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             self.apply_session_edits();
             let result = Message::tool_result(masked.id(), masked.name(), output.text, output.original_chars);
             self.tokens.added(self.tokens.estimate(message_chars(&result)));
-            self.state.push_message(result);
+            self.state.push_message(result, self.config.clock.now());
         }
         cancelled
     }
@@ -1179,7 +1207,7 @@ mod tests {
     use super::{
         EMPTY_MESSAGE, EMPTY_REMINDER, Masker, RHAI_PAD_TOOL, TurnConfig, TurnOutput, TurnRunner, UserInbox,
     };
-    use super::{message_chars, messages_chars};
+    use super::{message_chars, messages_chars, without_instant};
     use crate::agents::{
         ErrorClass, FinishReason, InferenceError, InferenceProvider, InferenceRequest, InferenceResponse,
         ModelProfile, ReportedUsage, ScriptedProvider,
@@ -1598,7 +1626,13 @@ mod tests {
     }
 
     fn roles(runner: &TurnRunner<impl InferenceProvider, Strategy, Arc<InMemoryStore>>) -> Vec<Message> {
-        runner.state().history().messages().to_vec()
+        runner
+            .state()
+            .history()
+            .messages()
+            .iter()
+            .map(without_instant)
+            .collect()
     }
 
     // --- scenarios -----------------------------------------------------------------------------------------------
@@ -1899,7 +1933,7 @@ mod tests {
                 .requests()
                 .get(1)
                 .is_some_and(|request| request.messages().first().is_some_and(
-                    |first| matches!(first, Message::User { content } if content.contains("the summary"))
+                    |first| matches!(first, Message::User { content, .. } if content.contains("the summary"))
                 )),
             "the second request starts with the summary"
         );
@@ -1929,8 +1963,14 @@ mod tests {
     async fn compaction_before_request() {
         let mut state = new_state("t-compaction");
         for index in 0..4 {
-            state.push_message(Message::user(format!("question {index} {}", "x".repeat(400))));
-            state.push_message(Message::assistant("a".repeat(400), None, Vec::new()));
+            state.push_message(
+                Message::user(format!("question {index} {}", "x".repeat(400))),
+                Timestamp::from_millis(1),
+            );
+            state.push_message(
+                Message::assistant("a".repeat(400), None, Vec::new()),
+                Timestamp::from_millis(1),
+            );
         }
         let provider = Arc::new(ScriptedProvider::new(vec![say("ok")]));
         let options = Options {
@@ -1960,7 +2000,7 @@ mod tests {
             "the request holds the summary and the new message only"
         );
         assert!(
-            matches!(messages.first(), Some(Message::User { content }) if content.contains("the summary")),
+            matches!(messages.first(), Some(Message::User { content, .. }) if content.contains("the summary")),
             "the summary comes first"
         );
         assert_eq!(
@@ -3305,6 +3345,7 @@ mod tests {
         let Some(Message::Discarded {
             cause,
             reasoning: Some(reasoning),
+            ..
         }) = history.last()
         else {
             panic!("the history must end with the discarded message, got {history:?}");
@@ -3483,6 +3524,7 @@ mod tests {
         let Some(Message::Discarded {
             cause,
             reasoning: Some(reasoning),
+            ..
         }) = history.last()
         else {
             panic!("the history must end with the discarded message, got {history:?}");
@@ -4261,5 +4303,125 @@ mod tests {
             "the rebuilt secret leaks: {everything}"
         );
         assert!(runner.state().title().is_some(), "the title was set");
+    }
+
+    /// A provider that advances the shared clock by 10 ms before each scripted answer and records the requests it
+    /// received, so that a test can watch the instants seen around each model call
+    /// (`agent-sessions/session#AC-17`).
+    struct Stepping {
+        clock: Arc<ManualClock>,
+        replies: Mutex<std::vec::IntoIter<Reply>>,
+        requests: Mutex<Vec<InferenceRequest>>,
+    }
+
+    impl Stepping {
+        fn new(clock: Arc<ManualClock>, replies: Vec<Reply>) -> Arc<Self> {
+            Arc::new(Self {
+                clock,
+                replies: Mutex::new(replies.into_iter()),
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn requests(&self) -> Vec<InferenceRequest> {
+            self.requests
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl InferenceProvider for Stepping {
+        fn complete(&self, request: InferenceRequest) -> impl Future<Output = Reply> + Send {
+            self.requests
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(request);
+            self.clock.advance(Duration::from_millis(10));
+            let reply = self
+                .replies
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .next()
+                .expect("the script answers every request");
+            std::future::ready(reply)
+        }
+    }
+
+    /// A native tool that advances the shared clock by 10 ms when called, so that the instant of the result differs
+    /// from the instant of the call that produced it.
+    struct Ticking {
+        name: &'static str,
+        clock: Arc<ManualClock>,
+    }
+
+    impl NativeTool for Ticking {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn definition(&self) -> Value {
+            json!({"name": self.name, "description": "a ticking test tool", "parameters": {"type": "object"}})
+        }
+
+        fn call<'call>(
+            &'call self,
+            _arguments: &'call Value,
+            _cancel: &'call CancelHandle,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'call>> {
+            self.clock.advance(Duration::from_millis(10));
+            Box::pin(std::future::ready(Ok("tick".to_owned())))
+        }
+    }
+
+    // Scenario: les messages portent l'instant de leur ajout
+    #[tokio::test]
+    async fn messages_carry_the_instant_of_their_addition() {
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
+        let options = Options {
+            clock: Arc::clone(&clock),
+            ..Options::named("t-stamp")
+        };
+        let provider = Stepping::new(
+            Arc::clone(&clock),
+            vec![call_tool("c1", "tick", json!({})), say("done")],
+        );
+        let (mut runner, parts) = assemble(Arc::clone(&provider), options);
+        let tool: Arc<dyn NativeTool> = Arc::new(Ticking {
+            name: "tick",
+            clock: Arc::clone(&clock),
+        });
+        assert!(
+            runner.with_native_tool(tool).is_ok(),
+            "the ticking tool is registered"
+        );
+        let output = run(&mut runner, "hello").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+
+        let saved = saved_state(&parts, "t-stamp").await;
+        let instants: Vec<Option<Timestamp>> = saved.history().messages().iter().map(Message::at).collect();
+        assert_eq!(
+            instants,
+            vec![
+                Some(Timestamp::from_millis(0)),  // the incoming user message
+                Some(Timestamp::from_millis(10)), // the assistant message with the tool call
+                Some(Timestamp::from_millis(20)), // the tool result
+                Some(Timestamp::from_millis(30)), // the final answer
+            ],
+            "the saved messages must carry, in the order of their addition, the instants read from the clock"
+        );
+
+        for request in provider.requests() {
+            assert!(
+                request.messages().iter().all(|message| message.at().is_none()),
+                "no request to the provider may carry a message timestamp"
+            );
+            assert!(
+                !serde_json::to_string(request.messages())
+                    .expect("the messages of a request serialize")
+                    .contains("\"at\""),
+                "no timestamp may enter a request in any form"
+            );
+        }
     }
 }

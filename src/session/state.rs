@@ -554,18 +554,24 @@ impl SessionState {
         self.run_handles = run_handles;
     }
 
-    /// Appends a message to the history. Nothing already in the history is changed.
-    pub(crate) fn push_message(&mut self, message: Message) {
-        self.history.push(message);
+    /// Appends a message to the history, stamped with the `at` instant of its addition
+    /// (`agent-sessions/session#FR-19`). Nothing already in the history is changed.
+    pub(crate) fn push_message(&mut self, message: Message, at: Timestamp) {
+        self.history.push(message, at);
     }
 
-    /// Appends a user message received during a turn, refused while a tool call waits for its result.
+    /// Appends a user message received during a turn, stamped with the `at` instant of its addition, refused while a
+    /// tool call waits for its result.
     ///
     /// # Errors
     ///
     /// Returns [`SessionError::PendingToolCall`] when some tool call has no result yet; the history is then unchanged.
-    pub(crate) fn push_user_during_turn<C: Into<String>>(&mut self, content: C) -> SessionResult<()> {
-        self.history.push_user_during_turn(content)
+    pub(crate) fn push_user_during_turn<C: Into<String>>(
+        &mut self,
+        content: C,
+        at: Timestamp,
+    ) -> SessionResult<()> {
+        self.history.push_user_during_turn(content, at)
     }
 
     /// Appends a segment, which becomes the current one.
@@ -664,8 +670,13 @@ mod tests {
     fn populated() -> SessionState {
         let clock = ManualClock::new(Timestamp::from_millis(1500));
         let mut state = minimal();
-        state.history.push(Message::user("list the pods"));
-        state.history.push(Message::assistant("done", None, Vec::new()));
+        state
+            .history
+            .push(Message::user("list the pods"), Timestamp::from_millis(1000));
+        state.history.push(
+            Message::assistant("done", None, Vec::new()),
+            Timestamp::from_millis(1000),
+        );
         state.segments.push(Segment::new(
             BoundaryKind::Start,
             SegmentContext::new(
@@ -783,7 +794,7 @@ mod tests {
             serde_json::from_str(&saved).expect("the saved text must be valid JSON");
         assert_eq!(
             document["format"],
-            json!({"major": 1, "minor": 1}),
+            json!({"major": 1, "minor": 2}),
             "the saved document must carry the current format version"
         );
         assert!(
@@ -1290,7 +1301,10 @@ mod tests {
     #[test]
     fn debug_of_a_state_shows_no_content() {
         let mut state = minimal().with_kind(SessionKind::Config);
-        state.history.push(Message::user("FAKE-SECRET in the history"));
+        state.history.push(
+            Message::user("FAKE-SECRET in the history"),
+            Timestamp::from_millis(0),
+        );
         state.variables.extend([(
             "token".to_owned(),
             TaggedValue::String("FAKE-SECRET in a variable".to_owned()),
@@ -1317,27 +1331,31 @@ mod tests {
     #[test]
     fn push_message_appends_in_order() {
         let mut state = minimal();
-        state.push_message(Message::user("first"));
-        state.push_message(Message::assistant("second", None, Vec::new()));
+        state.push_message(Message::user("first"), Timestamp::from_millis(10));
+        state.push_message(
+            Message::assistant("second", None, Vec::new()),
+            Timestamp::from_millis(20),
+        );
+        let instants: Vec<Option<Timestamp>> = state.history().messages().iter().map(Message::at).collect();
         assert_eq!(
-            state.history().messages(),
-            [
-                Message::user("first"),
-                Message::assistant("second", None, Vec::new())
-            ],
-            "messages must be appended in the order they were pushed"
+            instants,
+            vec![Some(Timestamp::from_millis(10)), Some(Timestamp::from_millis(20))],
+            "messages must be appended in the order they were pushed, each with its addition instant"
         );
     }
 
     #[test]
     fn push_user_during_turn_waits_for_tool_results() {
         let mut state = minimal();
-        state.push_message(Message::assistant(
-            "",
-            None,
-            vec![ToolCall::new("c1", "rhai_pad", json!({"script": "1"}))],
-        ));
-        let refused = state.push_user_during_turn("late");
+        state.push_message(
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall::new("c1", "rhai_pad", json!({"script": "1"}))],
+            ),
+            Timestamp::from_millis(10),
+        );
+        let refused = state.push_user_during_turn("late", Timestamp::from_millis(20));
         assert!(
             matches!(refused, Err(SessionError::PendingToolCall)),
             "a user message must be refused while a call waits, got {refused:?}"
@@ -1347,14 +1365,87 @@ mod tests {
             1,
             "a refused message must not be appended"
         );
-        state.push_message(Message::tool_result("c1", "rhai_pad", "1", None));
+        state.push_message(
+            Message::tool_result("c1", "rhai_pad", "1", None),
+            Timestamp::from_millis(30),
+        );
         state
-            .push_user_during_turn("late")
+            .push_user_during_turn("late", Timestamp::from_millis(40))
             .expect("the message is accepted once the result is there");
+        assert!(
+            matches!(state.history().messages().last(),
+                Some(Message::User { content, at })
+                if content == "late" && *at == Some(Timestamp::from_millis(40))),
+            "the accepted message must come after the result, with the instant it was given"
+        );
+    }
+
+    // Scenario (state.sdd #12) : l'aller-retour d'un état dont les messages portent des instants
+    #[test]
+    fn a_state_with_stamped_messages_round_trips() {
+        let mut state = minimal();
+        state.push_message(Message::user("first"), Timestamp::from_millis(10));
+        state.push_message(
+            Message::assistant("second", None, Vec::new()),
+            Timestamp::from_millis(20),
+        );
+        state
+            .push_user_during_turn("late", Timestamp::from_millis(30))
+            .expect("no call is pending, so the message is accepted");
+
+        let text = state.to_json().expect("the state must serialize");
+        let restored = SessionState::from_json(&text).expect("the state must load");
         assert_eq!(
-            state.history().messages().last(),
-            Some(&Message::user("late")),
-            "the accepted message must come after the result"
+            restored, state,
+            "an state whose messages carry instants must equal the original after a round trip"
+        );
+        let instants: Vec<Option<Timestamp>> =
+            restored.history().messages().iter().map(Message::at).collect();
+        assert_eq!(
+            instants,
+            vec![
+                Some(Timestamp::from_millis(10)),
+                Some(Timestamp::from_millis(20)),
+                Some(Timestamp::from_millis(30)),
+            ],
+            "each restored message must carry the instant its adding mutator was given"
+        );
+    }
+
+    // Scenario (state.sdd #12) : un état du format antérieur se relit sans instants puis se réécrit en 1.2
+    #[test]
+    fn a_state_in_the_earlier_format_rereads_without_instants_and_rewrites_in_1_2() {
+        let text = json!({
+            "id": "s-1",
+            "agent": {"name": "main-agent", "fingerprint": "sha-1"},
+            "format": {"major": 1, "minor": 1},
+            "history": [
+                {"role": "user", "content": "question"},
+                {"role": "assistant", "content": "answer", "reasoning": null, "tool_calls": []},
+            ],
+        })
+        .to_string();
+        let state = SessionState::from_json(&text).expect("a format 1.1 state must load under 1.2");
+        assert!(
+            state
+                .history()
+                .messages()
+                .iter()
+                .all(|message| message.at().is_none()),
+            "a state of the earlier format must read with messages carrying no instant"
+        );
+
+        let saved = state.to_json().expect("the reread state must serialize");
+        let document: serde_json::Value =
+            serde_json::from_str(&saved).expect("the saved text must be valid JSON");
+        assert_eq!(
+            document["format"],
+            json!({"major": 1, "minor": 2}),
+            "the rewritten state must carry the current 1.2 format, the label not lying about the read"
+        );
+        assert!(
+            !saved.contains("\"at\""),
+            "no instant may be invented for messages read without one, got {saved}"
         );
     }
 

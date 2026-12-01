@@ -60,11 +60,11 @@ fn render_transcript(messages: &[Message], replayed: &[Option<&Reasoning>]) -> S
 /// (`agent-sessions/session#FR-16`).
 fn render_message(message: &Message) -> Option<String> {
     Some(match message {
-        Message::System { content } => format!("system: {content}"),
-        Message::User { content } => format!("user: {content}"),
+        Message::System { content, .. } => format!("system: {content}"),
+        Message::User { content, .. } => format!("user: {content}"),
         Message::Assistant { content, .. } => format!("assistant: {content}"),
         Message::ToolResult { tool, content, .. } => format!("tool {tool}: {content}"),
-        Message::Boundary { kind } => format!("boundary: {}", boundary_text(*kind)),
+        Message::Boundary { kind, .. } => format!("boundary: {}", boundary_text(*kind)),
         Message::Discarded { .. } => return None,
     })
 }
@@ -194,6 +194,7 @@ mod tests {
     use super::{
         CompactionStrategy as _, DEFAULT_SUMMARY_PROMPT, DefaultStrategy, Digest, Summarizer, summary_prompt,
     };
+    use crate::clock::Timestamp;
     use crate::context::{ContextError, ContextResult, ReplayMode};
     use crate::session::{BoundaryKind, DiscardCause, History, Message, Reasoning, ToolCall};
 
@@ -254,16 +255,22 @@ mod tests {
 
     fn four_messages() -> History {
         let mut history = History::new();
-        history.push(Message::user("q1"));
-        history.push(Message::assistant("a1", None, Vec::new()));
-        history.push(Message::user("q2"));
-        history.push(Message::assistant("a2", None, Vec::new()));
+        history.push(Message::user("q1"), Timestamp::from_millis(1));
+        history.push(
+            Message::assistant("a1", None, Vec::new()),
+            Timestamp::from_millis(1),
+        );
+        history.push(Message::user("q2"), Timestamp::from_millis(1));
+        history.push(
+            Message::assistant("a2", None, Vec::new()),
+            Timestamp::from_millis(1),
+        );
         history
     }
 
     fn summary_content(messages: &[Message]) -> Option<&str> {
         match messages.get(1) {
-            Some(Message::User { content }) => Some(content.as_str()),
+            Some(Message::User { content, .. }) => Some(content.as_str()),
             _ => None,
         }
     }
@@ -288,7 +295,8 @@ mod tests {
             matches!(
                 messages.first(),
                 Some(Message::Boundary {
-                    kind: BoundaryKind::Compaction
+                    kind: BoundaryKind::Compaction,
+                    ..
                 })
             ),
             "the new segment opens with a Compaction boundary, got {messages:?}"
@@ -307,12 +315,15 @@ mod tests {
     #[tokio::test]
     async fn reasoning_follows_the_replay_mode() {
         let mut history = History::new();
-        history.push(Message::user("question"));
-        history.push(Message::assistant(
-            "answer",
-            Some(Reasoning::new("provider-a", "thinking")),
-            Vec::new(),
-        ));
+        history.push(Message::user("question"), Timestamp::from_millis(1));
+        history.push(
+            Message::assistant(
+                "answer",
+                Some(Reasoning::new("provider-a", "thinking")),
+                Vec::new(),
+            ),
+            Timestamp::from_millis(1),
+        );
         let with_replay =
             DefaultStrategy::new(RecordingSummarizer::answering("summary"), ReplayMode::AllTurns);
         let without_replay =
@@ -338,12 +349,18 @@ mod tests {
     #[tokio::test]
     async fn a_discarded_message_renders_nothing_and_neighbours_keep_their_order() {
         let mut history = History::new();
-        history.push(Message::user("before"));
-        history.push(Message::discarded(
-            DiscardCause::Truncated,
-            Some(Reasoning::new("provider-a", "hidden thought")),
-        ));
-        history.push(Message::assistant("after", None, Vec::new()));
+        history.push(Message::user("before"), Timestamp::from_millis(1));
+        history.push(
+            Message::discarded(
+                DiscardCause::Truncated,
+                Some(Reasoning::new("provider-a", "hidden thought")),
+            ),
+            Timestamp::from_millis(1),
+        );
+        history.push(
+            Message::assistant("after", None, Vec::new()),
+            Timestamp::from_millis(1),
+        );
         let strategy = DefaultStrategy::new(
             RecordingSummarizer::answering("the summary"),
             ReplayMode::AllTurns,
@@ -363,13 +380,19 @@ mod tests {
     #[tokio::test]
     async fn tool_calls_and_tool_names_are_in_the_transcript() {
         let mut history = History::new();
-        history.push(Message::user("run it"));
-        history.push(Message::assistant(
-            "",
-            None,
-            vec![ToolCall::new("call-1", "rhai_pad", json!({"script": "1+1"}))],
-        ));
-        history.push(Message::tool_result("call-1", "rhai_pad", "2", None));
+        history.push(Message::user("run it"), Timestamp::from_millis(1));
+        history.push(
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall::new("call-1", "rhai_pad", json!({"script": "1+1"}))],
+            ),
+            Timestamp::from_millis(1),
+        );
+        history.push(
+            Message::tool_result("call-1", "rhai_pad", "2", None),
+            Timestamp::from_millis(1),
+        );
         let strategy = DefaultStrategy::new(RecordingSummarizer::answering("summary"), ReplayMode::AllTurns);
         let result = strategy.compact(&history, None).await;
         assert!(result.is_ok(), "the compaction succeeds, got {result:?}");
@@ -383,12 +406,15 @@ mod tests {
     #[tokio::test]
     async fn no_compaction_between_a_tool_call_and_its_result() {
         let mut history = History::new();
-        history.push(Message::user("read the notes"));
-        history.push(Message::assistant(
-            "",
-            None,
-            vec![ToolCall::new("call-1", "read_file", json!({"path": "notes.md"}))],
-        ));
+        history.push(Message::user("read the notes"), Timestamp::from_millis(1));
+        history.push(
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall::new("call-1", "read_file", json!({"path": "notes.md"}))],
+            ),
+            Timestamp::from_millis(1),
+        );
         let strategy = DefaultStrategy::new(RecordingSummarizer::answering("summary"), ReplayMode::AllTurns);
         let result = strategy.compact(&history, None).await;
         assert!(
@@ -458,8 +484,11 @@ mod tests {
     #[tokio::test]
     async fn multiline_content_stays_readable() {
         let mut history = History::new();
-        history.push(Message::user("line one\nline two"));
-        history.push(Message::assistant("first\nsecond\n\nfourth", None, Vec::new()));
+        history.push(Message::user("line one\nline two"), Timestamp::from_millis(1));
+        history.push(
+            Message::assistant("first\nsecond\n\nfourth", None, Vec::new()),
+            Timestamp::from_millis(1),
+        );
         let strategy = DefaultStrategy::new(RecordingSummarizer::answering("summary"), ReplayMode::AllTurns);
         let result = strategy.compact(&history, None).await;
         assert!(result.is_ok(), "the compaction succeeds, got {result:?}");
@@ -474,12 +503,15 @@ mod tests {
     #[tokio::test]
     async fn reasoning_line_has_the_exact_form() {
         let mut history = History::new();
-        history.push(Message::user("question"));
-        history.push(Message::assistant(
-            "answer",
-            Some(Reasoning::new("provider-a", "thinking")),
-            Vec::new(),
-        ));
+        history.push(Message::user("question"), Timestamp::from_millis(1));
+        history.push(
+            Message::assistant(
+                "answer",
+                Some(Reasoning::new("provider-a", "thinking")),
+                Vec::new(),
+            ),
+            Timestamp::from_millis(1),
+        );
         let strategy = DefaultStrategy::new(RecordingSummarizer::answering("summary"), ReplayMode::AllTurns);
         let result = strategy.compact(&history, None).await;
         assert!(result.is_ok(), "the compaction succeeds, got {result:?}");

@@ -117,7 +117,7 @@ pub(in crate::session) fn display(state: &SessionState, redactor: &Redactor) -> 
     sections.push(civil_date(state.created_at().as_millis()));
     let mut title = sections.join(SECTION_SEPARATOR);
     let first_message = state.history().messages().iter().find_map(|message| {
-        if let Message::User { content } = message {
+        if let Message::User { content, .. } = message {
             Some(content.as_str())
         } else {
             None
@@ -221,7 +221,10 @@ mod tests {
         );
 
         let mut by_message = state_at(0);
-        by_message.push_message(Message::user("why does s3cr3t-token fail"));
+        by_message.push_message(
+            Message::user("why does s3cr3t-token fail"),
+            Timestamp::from_millis(1),
+        );
         let default = by_message.display_title(&redactor);
         assert!(
             !default.contains("s3cr3t-token"),
@@ -242,8 +245,11 @@ mod tests {
             "ops-agent \u{b7} prod-k8s \u{b7} 2023-11-14",
             "without a message the last section is omitted"
         );
-        state.push_message(Message::user("pourquoi loki red\u{e9}marre"));
-        state.push_message(Message::user("second message ignored"));
+        state.push_message(
+            Message::user("pourquoi loki red\u{e9}marre"),
+            Timestamp::from_millis(1),
+        );
+        state.push_message(Message::user("second message ignored"), Timestamp::from_millis(1));
         assert_eq!(
             state.display_title(&Redactor::new()),
             "ops-agent \u{b7} prod-k8s \u{b7} 2023-11-14 \u{2014} pourquoi loki red\u{e9}marre",
@@ -259,7 +265,10 @@ mod tests {
     #[test]
     fn default_title_excerpt_and_total_are_bounded() {
         let mut state = state_at(0);
-        state.push_message(Message::user(format!("line one\n{}", "x".repeat(200))));
+        state.push_message(
+            Message::user(format!("line one\n{}", "x".repeat(200))),
+            Timestamp::from_millis(1),
+        );
         let shown = state.display_title(&Redactor::new());
         let (head, excerpt) = shown
             .split_once(" \u{2014} ")
@@ -295,7 +304,7 @@ mod tests {
     #[test]
     fn a_set_title_is_shown_as_is() {
         let mut state = state_at(1_700_000_000_000);
-        state.push_message(Message::user("hello"));
+        state.push_message(Message::user("hello"), Timestamp::from_millis(1));
         let _title = state.set_title("My title");
         assert_eq!(
             state.display_title(&Redactor::new()),
@@ -400,7 +409,10 @@ mod tests {
         let secret = "s3cr3t-token";
         let redactor = redactor_with(secret);
         let mut state = state_at(0);
-        state.push_message(Message::user(format!("{}{secret} tail", "y".repeat(50))));
+        state.push_message(
+            Message::user(format!("{}{secret} tail", "y".repeat(50))),
+            Timestamp::from_millis(1),
+        );
         assert_no_fragment(&state.display_title(&redactor), secret);
     }
 
@@ -410,7 +422,7 @@ mod tests {
         let redactor = redactor_with("ab cd ef");
         for raw in ["ab\ncd ef", "ab  cd  ef"] {
             let mut state = state_at(0);
-            state.push_message(Message::user(raw));
+            state.push_message(Message::user(raw), Timestamp::from_millis(1));
             let shown = state.display_title(&redactor);
             assert!(
                 !shown.contains("ab cd ef"),

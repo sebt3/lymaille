@@ -2004,7 +2004,7 @@ mod tests {
             // session of this test has a title, so that the summary has no other way to show a message.
             value["title"] = json!("Posed title");
             let mut history = History::new();
-            history.push(Message::user("MESSAGE-TEXT-ALPHA"));
+            history.push(Message::user("MESSAGE-TEXT-ALPHA"), Timestamp::from_millis(1));
             value["history"] = serde_json::to_value(&history).expect("the history serializes");
             value["variables"] = json!({
                 "held": serde_json::to_value(TaggedValue::String("VARIABLE-VALUE-BETA".to_owned()))
@@ -3220,7 +3220,10 @@ mod tests {
             &ManualClock::new(Timestamp::from_millis(7)),
         );
         let mut untitled = past_session("past-u", "work-agent");
-        untitled.push_message(Message::user("why does s3cr3t-token fail"));
+        untitled.push_message(
+            Message::user("why does s3cr3t-token fail"),
+            Timestamp::from_millis(1),
+        );
         let sessions = store_with(vec![state, untitled]).await;
         let mut host = Host::new(
             Index::listing(vec![session_id("past-s"), session_id("past-u")]),

@@ -85,6 +85,7 @@ mod tests {
         ErrorClass, InferenceError, InferenceProvider as _, InferenceRequest, InferenceResponse,
         ModelProfile, ResolvedProfile, ScriptedProvider,
     };
+    use crate::clock::Timestamp;
     use crate::context::{
         CompactionStrategy as _, ContextError, DEFAULT_SUMMARY_PROMPT, DefaultStrategy, Digest, ReplayMode,
         Summarizer as _,
@@ -254,9 +255,12 @@ mod tests {
         let provider = Arc::new(ScriptedProvider::new(vec![Ok(answer(SUMMARY))]));
         let strategy = DefaultStrategy::new(ProviderSummarizer::new(provider, profile()), ReplayMode::None);
         let mut history = History::new();
-        history.push(Message::user("draw a map"));
-        history.push(Message::assistant("here it is", None, Vec::new()));
-        history.push(Message::user("and a legend"));
+        history.push(Message::user("draw a map"), Timestamp::from_millis(1));
+        history.push(
+            Message::assistant("here it is", None, Vec::new()),
+            Timestamp::from_millis(1),
+        );
+        history.push(Message::user("and a legend"), Timestamp::from_millis(1));
         let messages = strategy
             .compact(&history, None)
             .await
@@ -265,13 +269,14 @@ mod tests {
             matches!(
                 messages.first(),
                 Some(Message::Boundary {
-                    kind: BoundaryKind::Compaction
+                    kind: BoundaryKind::Compaction,
+                    ..
                 })
             ),
             "the new segment opens with a Compaction boundary, got {messages:?}"
         );
         assert!(
-            matches!(messages.get(1), Some(Message::User { content }) if content.contains(SUMMARY)),
+            matches!(messages.get(1), Some(Message::User { content, .. }) if content.contains(SUMMARY)),
             "the boundary is followed by a user message carrying the summary, got {messages:?}"
         );
     }
