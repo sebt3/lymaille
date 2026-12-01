@@ -13,6 +13,7 @@ Exposes:
   @skill_definition
   @session_context_registration
   @builtin_rhai_pad_skill
+  @RESERVED_SKILL_NAME (`pub(crate)` : le nom du skill intégré, nom réservé unique)
 
 Accepts:
   @SkillTool::new: les @Skill accordés (avec leur toolset), le skill intégré, un @ResolvedContext, un @SessionMeta, le plafond de rendu et le @Redactor de la session, partagé en `Arc<Redactor>` (décision du 2026-10-31, D-c).
@@ -35,6 +36,9 @@ Raises:
 Must:
   `skill` ne passe pas par Rhai : il se rend sans aucun appel à `rhai_pad` (`agent-sessions/toolsets#AC-11`).
   Un skill intégré, toujours disponible, enseigne l'usage de `rhai_pad`, l'introspection et les limites de `agent-sessions#CON-4` ; son texte est en anglais (il parle au modèle) et cite le bloc de ../scratchpad/introspect.sdd (@limits_notice).
+  Le nom du skill intégré est une réserve unique (@RESERVED_SKILL_NAME, valeur `rhai-pad`) : il n'est jamais un skill accordé ni
+    présenté, et ./toolset.sdd comme ./assemble.sdd le refusent comme les noms de modules natifs, de sorte que @SkillTool::new de
+    toute session se construit (`agent-sessions/toolsets#FR-18`, `sebt3/lymaille#24`).
   `session_context()` est déclarée déterministe auprès de Rhai, rend une copie, est lisible depuis un script du LLM et depuis une fonction d'un module de toolset (une constante de scope n'est pas visible d'un module) : la modifier n'affecte pas la valeur lue ensuite (`agent-sessions/toolsets#AC-10`).
   Aucune panique, aucune E/S.
   Un secret déclaré au @Redactor de la session n'apparaît jamais dans un texte que `skill` rend (liste, corps, document) ni dans la copie que `session_context()` donne : les textes, les clés et les nombres qui contiennent le secret sont masqués (décision du 2026-10-31, D-c). Le @Redactor est partagé en `Arc` : ses secrets sont fixés avant la construction du registre et du tool ; un secret déclaré plus tard n'est pas vu.
@@ -162,3 +166,4 @@ Tasks:
   [x] #4 Lot P2 (décisions du 2026-10-31) : @SkillTool implémente @NativeTool, @skill_definition, réécriture du corps du skill intégré (abrégé de Rhai, deux appels d'exemple, nombres lisibles dans @limits_notice) ; clôt #2 avec ../scratchpad/introspect.sdd #7.
   [x] #6 Recherche sémantique des skills (lot 0.4.0, `agent-sessions/modules#FR-15`, `AC-11`, `agent-sessions/toolsets#FR-18`) : après ../modules/semantic.sdd #1 et #2. Tests des quatre Scenarios ci-dessus vus échouer, puis @SkillTool::with_semantic_index, @SkillTool::search et les arguments `query` et `limit` de la définition avec index (variante privée `search_definition` ; @skill_definition elle-même n'est pas modifiée), sous `#[cfg(feature = "embedder")]` ; la recherche rend le nom et la description (rendus, masqués par le @Redactor, comme `list`) et le score, jamais le corps. Même plafond de rendu que le reste du tool. Sans la feature, @skill_definition et le comportement sont inchangés, vérifié par un test sans la feature. Le tool `skill` dépend de ../modules/semantic.sdd (sens de dépendance `toolsets` vers `modules`, déjà celui de ./assemble.sdd).
       Validé le 2026-11-22 (validator) : voir ../modules/semantic.sdd #4.
+  [ ] #7 `sebt3/lymaille#24` (lot 0.5.0, `agent-sessions/toolsets#FR-18`, `AC-21`) : exposer @RESERVED_SKILL_NAME (`pub(crate)`, valeur `rhai-pad`, dérivée du nom de @builtin_rhai_pad_skill pour qu'ils ne puissent diverger) ; consommé par ./toolset.sdd #6 et ./assemble.sdd #6.

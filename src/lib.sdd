@@ -19,6 +19,7 @@ References:
   ./runtime/runtime.sdd
   ./delegation/delegation.sdd
   ./tools/tools.sdd
+  ./host.sdd
   ./ts_contract.sdd
 
 Must:
@@ -31,6 +32,7 @@ Must:
   Déclarer le module de test `ts_contract` sous `#[cfg(all(test, feature = "ts-rs"))]` (./ts_contract.sdd) ; ce module ne se ré-exporte pas.
 
 Tasks:
+  [ ] #3 Déclarer ./host.rs (./host.sdd) et ré-exporter à la racine ce qu'il expose, sans rien d'autre, à sa livraison (lot 0.5.0).
   [x] #1 Ajouter les déclarations `mod` et les `pub use` au fil des specs enfants livrées.
   [x] #2 Référence gardée `#[cfg(feature = "ts-rs")] use ts_rs as _;` (décision du développeur principal du 2026-11-13) : sous la feature,
       le lint `unused_crate_dependencies` (dénis, harnais) refuserait la dépendance optionnelle avant que des dérives `TS` existent

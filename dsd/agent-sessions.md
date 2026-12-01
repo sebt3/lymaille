@@ -487,7 +487,14 @@ et `toolsets` ; `context-window` opère sur l'historique de `session`. Aucune d�
       `Embedder` utilisable comme modèle d'un index de `rig`, pour que l'index passe par les garde-fous de l'`Embedder`. (4) Aucune
       donnée vectorielle n'est stockée par la librairie (`CON-1`) : la persistance des vecteurs, leur réindexation à chaque changement et le
       rattachement du `model_id` aux vecteurs persistés sont à l'hôte, qui invalide son index quand le `model_id` change.
-    - **Alternatives:** un trait d'index propre à lymaille, écarté : l'index de `rig` couvre le besoin et le choix du développeur est de
+
+      **Amendé le 2026-12-01 (`sebt3/lymaille#25`, user instruction):** le point (3) ne s'appuie plus sur `VectorStoreIndex` de `rig`
+      comme contrat de l'hôte : la recherche s'adresse à un port propre à lymaille (`modules` FR-16 amendée), objet dynamique réduit à
+      ce que la librairie consomme ; l'index de `rig` devient un adaptateur de ce port parmi d'autres et garde les garde-fous de
+      l'`Embedder`. Les points (1), (2) et (4) sont inchangés. L'alternative « trait d'index propre », écartée faute de besoin, est
+      levée : un hôte à recherche maison (SQL, `pgvector`) devait implémenter un `top_n` générique que rien n'appelle et ajouter une
+      dépendance directe à `rig-core` à la version épinglée.
+    - **Alternatives:** un trait d'index propre à lymaille, écarté en 2026-11-20 puis retenu le 2026-12-01 (amendement ci-dessus) : l'index de `rig` couvre le besoin et le choix du développeur était de
       réutiliser `rig` ; passer le modèle de `rig` tel quel comme port, écarté : les garde-fous de (1) manqueraient et l'erreur de `rig`
       fuit l'adresse (`CON-3`) ; un décorateur de stockage qui réindexe à chaque écriture, écarté : il lierait l'écriture d'une Memory à
       l'inférence.

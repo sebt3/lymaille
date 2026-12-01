@@ -70,15 +70,18 @@ non-interruption sur le temps.
 - **FR-11 - MUST:** Au début de chaque segment de contexte (début de session, sortie de compaction, restauration), la session
   persiste le contexte tel que le modèle l'a reçu : le prompt système rendu, les définitions des tools natifs (`rhai_pad` et `skill`) et le profil
   de modèle résolu (identifiant et mode de rejeu du raisonnement). Une restauration qui re-rend le prompt avec des
-  définitions plus récentes (FR-10) ne remplace pas ce qui a été envoyé auparavant.
-    - **Source:** user instruction, 2026-10-24 ; agent-sessions#DEC-12 ; contenu confirmé, user instruction, 2026-10-27
-    - **Verified by:** `AC-7`
+  définitions plus récentes (FR-10) ne remplace pas ce qui a été envoyé auparavant. Un nouveau segment de restauration n'est
+  ouvert que lorsque le contexte apporté diffère du dernier segment persisté ; à contexte identique rien n'est ajouté.
+    - **Source:** user instruction, 2026-10-24 ; agent-sessions#DEC-12 ; contenu confirmé, user instruction, 2026-10-27 ; ouverture
+      du segment seulement sur contexte différent, `sebt3/lymaille#23`, user instruction, 2026-12-01
+    - **Verified by:** `AC-7`, `AC-16`
 
 - **FR-12 - MUST:** L'historique persisté garde chaque message tel que le modèle l'a reçu ou produit : sorties de `rhai_pad`
   après plafonnement et troncature, sorties de `skill`, raisonnement avec son émetteur, appels d'outils. Les frontières de segment
-  (compaction, restauration) y sont marquées.
-    - **Source:** user instruction, 2026-10-24 ; agent-sessions#DEC-12
-    - **Verified by:** `AC-7`
+  (compaction, restauration) y sont marquées ; seule une compaction borne l'historique envoyé au modèle, une frontière de
+  restauration est une marque qui ne masque rien.
+    - **Source:** user instruction, 2026-10-24 ; agent-sessions#DEC-12 ; règle de coupe, `sebt3/lymaille#23`, user instruction, 2026-12-01
+    - **Verified by:** `AC-7`, `AC-16`
 
 - **FR-13 - MUST:** Chaque tour et chaque run enregistre des signaux de qualité exploitables après coup : issue (résultat
   valide, échec ou annulation), nombre d'erreurs Rhai et de corrections, agent producteur du run, sous-agent et étape de
@@ -134,6 +137,21 @@ non-interruption sur le temps.
   qui indexe les erreurs de script n'a plus à les reconstituer.
     - **Source:** `sebt3/lymaille#14` point 1, 2026-11-17
     - **Verified by:** `AC-15`
+
+- **FR-19 - MUST:** Chaque message ajouté à l'historique persisté porte l'instant de son ajout, pris à l'horloge injectée
+  (`agent-sessions#NFR-1`), persisté avec la session et lisible par l'hôte. C'est un champ optionnel : une session sauvegardée avant
+  ce changement reste lisible et ses messages ne portent pas d'instant. L'horodatage n'entre ni dans la requête envoyée au modèle
+  ni dans l'estimation de tokens.
+    - **Source:** `sebt3/lymaille#26`, 2026-12-01
+    - **Verified by:** `AC-17`
+
+- **FR-20 - MUST:** La librairie fournit une façade de montage de session complète, construite à partir de ce que seul l'hôte
+  possède (définition d'agent, ToolsetContext résolu, capacités brutes, stores, fournisseur d'inférence, horloge, événements,
+  résumeur de compaction éventuel) : modules et outils natifs selon la nature de la session, `session_context()`, prompt système
+  rendu, définitions des outils natifs du segment, compaction. Les briques actuelles restent publiques pour un hôte qui compose à
+  la main ; la façade ne cite au modèle aucun élément qu'elle ne monte pas.
+    - **Source:** `sebt3/lymaille#28`, 2026-12-01
+    - **Verified by:** `AC-18`
 
 ## Décisions
 
@@ -218,6 +236,19 @@ Source: user instruction, 2026-10-24
 - **AC-15:** Un script qui échoue à la ligne 3, colonne 5 produit un événement `Script` dont la classe et la position sont celles de
   l'erreur ; un script réussi n'en porte aucune ; un événement `Script` sérialisé sans ces champs se relit, et les champs absents ne
   sont pas écrits ; ni la position ni la classe ne révèlent un secret.
+
+- **AC-16:** Une session restaurée et relancée avec un prompt système et des définitions d'outils différents : la requête porte les
+  nouveaux, un segment `Restore` s'ajoute à l'état et la frontière correspondante à l'historique, les segments antérieurs restent
+  intacts et l'historique envoyé couvre tout ce qui suit la dernière compaction. Avec le même contexte, aucun segment ne s'ajoute et
+  la requête est inchangée.
+
+- **AC-17:** Sous horloge manuelle, après un tour avec appel d'outil, les messages utilisateur, assistant et résultat d'outil portent
+  des instants croissants, identiques après sauvegarde et relecture. Une session du format antérieur se charge avec des messages sans
+  instant. La requête envoyée au modèle est identique à celle d'avant le changement.
+
+- **AC-18:** Une session montée par la façade pour chaque nature annonce `rhai_pad` et `skill`, répond à `session_context()` depuis un
+  script, expose exactement les modules que la table des modules natifs donne à cette nature et envoie un prompt rendu. Chaque élément
+  que le skill intégré cite répond dans cette session.
 
 ## Réalisation SpecDD
 

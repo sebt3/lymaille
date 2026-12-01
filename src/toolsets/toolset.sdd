@@ -31,6 +31,10 @@ Must:
   Aucune valeur propre à un environnement dans le toolset : les valeurs par défaut des paramètres sont génériques (`agent-sessions#BR-3`).
   La description d'un toolset est non blanche, et la valeur par défaut d'un @ParamDecl passe le même contrôle de secret que ./toolset_context.sdd (@ToolsetsError::InvalidToolset) : le toolset ne porte aucune valeur d'environnement (décidé le 2026-10-29, à confirmer).
   Les noms de paramètres, de rôles, de skills et de dépendances sont uniques chacun dans leur catégorie.
+  Le nom du skill intégré `rhai-pad` est réservé (@RESERVED_SKILL_NAME, ./native.sdd) : l'ajout comme le remplacement d'un skill
+    portant ce nom sont refusés par @ToolsetsError::InvalidToolset dont le message nomme la règle. La (dé)sérialisation reste
+    structurelle : ./assemble.sdd refuse à l'assemblage un toolset porteur parvenu par un chemin hors constructeur (règle gardée
+    là, pas de contrôle de lecture mort) (`agent-sessions/toolsets#FR-18`, `sebt3/lymaille#24`).
   La version ne change que lorsque le contrat de sortie change (voir ./contract.sdd).
   Se sérialise et se désérialise à l'identique.
   Sous la feature `ts-rs`, @Toolset, @ParamDecl et @RoleDecl dérivent `TS` sans changer la sérialisation serde ; la déclaration TypeScript décrit exactement la forme serde (`agent-sessions#NFR-4`).
@@ -71,6 +75,11 @@ Scenario: replace_skill remplace un skill de même nom
   When replace_skill reçoit un autre skill `deploy`, puis un skill `rollback`
   Then le toolset porte le nouveau `deploy` (l'ancien corps a disparu) et `rollback`, et un ajout ordinaire du même nom reste refusé comme doublon
 
+Scenario: un skill au nom réservé est refusé
+  Given un toolset
+  When with_skill reçoit un skill nommé `rhai-pad`, puis replace_skill en reçoit un
+  Then les deux tentatives échouent avec InvalidToolset et le message nomme la règle du nom réservé
+
 Tasks:
   [x] #P8 Lot 0.3.1-C (`src/secret.sdd` #3, décision du développeur principal du 2026-11-18) : sous le nouveau contrat du détecteur, `Bearer abc` n'est plus un secret ; dans `secret_like_default_refused`, le défaut `"Bearer abc"` devient `Bearer` suivi d'un jeton plausible d'au moins 16 caractères (par exemple `Bearer abcdefghijklmnop0123`) : le refus testé ne change pas de sens. Aucun changement de comportement du toolset.
       Validé le 2026-11-18 (validator, lot 0.3.1-C groupé) : rouge `secret_like_default_refused` vu après changement du détecteur ; littéral adapté, refus asserté, comportement inchangé.
@@ -85,3 +94,4 @@ Tasks:
   [x] #P5 @Toolset::with_secret_detector (lot P5, 2026-10-31).
   [x] #P7 @Toolset::replace_skill (Décision du 2026-10-31 (lot T2, lacune relevée à la validation de T1)).
   [x] #5 `ts-rs` (`sebt3/lymaille#10`) : dériver `TS` sous la feature `ts-rs` pour @Toolset, @ParamDecl et @RoleDecl. Les champs `serde(skip)` (détecteur) n'apparaissent pas dans la déclaration ; `default` de @ParamDecl est toujours écrit (`null` compris). Poser `#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]` sans `#[ts(export)]` (ses tests générés écrivent des fichiers). Un entier 64 bits (`u64`, `NonZeroU64`) se sérialise en nombre JSON : `#[cfg_attr(feature = "ts-rs", ts(type = "number"))]`, jamais `bigint`. Un champ avec `skip_serializing_if` est optionnel dans la déclaration (`ts(optional)`, à vérifier dans la documentation de la version retenue de `ts-rs`). Une version `Semver` (`serde(with = "semver_text")`) se déclare `string` ; une valeur `serde_json::Value` utilise l'implémentation `serde-json-impl`. Aucun test de sérialisation existant ne change ; une erreur de compilation sous la feature est le rouge attendu. Dépend de la tâche « feature `ts-rs` » de /lymaille.sdd (elle ajoute la dépendance optionnelle) ; le contrat est vérifié par ../ts_contract.sdd.
+  [ ] #6 `sebt3/lymaille#24` (lot 0.5.0, `agent-sessions/toolsets#FR-18`, `AC-21`) : dépend de ./native.sdd #7 — refus du nom réservé dans l'ajout de skill et dans @Toolset::replace_skill (@ToolsetsError::InvalidToolset, message fige « a skill name is reserved »), test du Scenario ci-dessus. ./skill.sdd inchangé : @Skill::new valide la forme du nom, la réserve est une règle du toolset.

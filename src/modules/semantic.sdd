@@ -1,9 +1,9 @@
 Spec: semantic
 
 Purpose:
-  Recherche sémantique des Memory et des skills : l'index que l'hôte fournit (un `VectorStoreIndex` de `rig`, par portée de Memory et pour les skills), la fonction Rhai `search` de chaque module Memory, les textes à embeder pour une Memory et pour un skill,
-    et l'erreur explicite d'un index absent. La librairie interroge l'index par identifiants, relit titre ou nom auprès du stockage de l'hôte, ne stocke aucun vecteur et ne réindexe rien d'elle-même
-    (`agent-sessions/modules#FR-14`, `FR-15`, `FR-16`, `AC-10`, `AC-11`, `AC-12`, `agent-sessions#DEC-15`, `agent-sessions#CON-1`). Entièrement derrière la feature Cargo `embedder` (`agent-sessions#NFR-5`).
+  Recherche sémantique des Memory et des skills : le port @SemanticSearch que l'hôte implémente et fournit (par portée de Memory et pour les skills), l'adaptateur de l'index de `rig`, la fonction Rhai `search` de chaque module Memory, les textes à embeder pour une Memory et pour un skill,
+    et l'erreur explicite d'un port absent. La librairie interroge le port par identifiants, relit titre ou nom auprès du stockage de l'hôte, ne stocke aucun vecteur et ne réindexe rien d'elle-même
+    (`agent-sessions/modules#FR-14`, `FR-15`, `FR-16` amendée, `AC-10`, `AC-11`, `AC-12`, `agent-sessions#DEC-15` amendée, `agent-sessions#CON-1`). Entièrement derrière la feature Cargo `embedder` (`agent-sessions#NFR-5`).
 
 Owns:
   ./semantic.rs
@@ -27,29 +27,35 @@ Depends on:
   ./memory.sdd
   ./error.sdd
   rhai
-  rig-core (feature `embedder`)
+  rig-core (feature `embedder`, pour l'adaptateur @SemanticIndex::from_rig seulement : le port n'en exige aucune)
   vynil-core
 
 Exposes:
   @SemanticIndex
   @SemanticHit
+  @SemanticSearch
+  @SemanticSearchError
   @memory_embedding_text
   @skill_embedding_text
 
 Accepts:
-  @SemanticIndex::new: un index de `rig` (`I: VectorStoreIndex` dont le filtre est celui par défaut, `Filter<serde_json::Value>`) ; rend un index partageable (`Arc`), `Clone`, `Send + Sync`, que l'hôte fournit. C'est la seule frontière avec `rig` côté recherche : le trait `VectorStoreIndex` n'est pas utilisable comme objet (type associé), l'adaptateur le masque.
-  @SemanticIndex::search: une requête texte et un nombre maximal de résultats (au moins 1) ; interroge `top_n_ids` de l'index (jamais `top_n`, la librairie n'impose aucun type de document) ; rend des @SemanticHit.
+  @SemanticSearch (port de la librairie, feature `embedder`) : trait à implémenter par l'hôte, utilisable en objet dynamique (`dyn`), réduit à ce que la librairie consomme — aucune méthode générique, aucun type de document, aucun type de `rig` n'apparaît dans sa signature (`agent-sessions/modules#FR-16` amendée, `sebt3/lymaille#25`).
+  @SemanticSearch::search : une requête texte et un nombre maximal de résultats (au moins 1) ; rend une liste de @SemanticHit dans l'ordre de pertinence décroissante, ou un @SemanticSearchError.
+  @SemanticSearchError : un message d'échec ; ne porte jamais la requête (`agent-sessions#CON-3`).
+  @SemanticIndex::new : un implémentat de @SemanticSearch (pointeur partagé, `Send + Sync`), fourni par l'hôte — un index SQL maison (`pgvector`), un service tiers, ou l'adaptateur `rig` ; c'est le constructeur courant de la recherche. L'@SemanticIndex rendu est partageable (`Arc`), `Clone`, `Send + Sync`.
+  @SemanticIndex::search : une requête texte et un nombre maximal de résultats (au moins 1) ; interroge @SemanticSearch::search du port ; rend des @SemanticHit.
+  @SemanticIndex::from_rig : un index de `rig` (`I: VectorStoreIndex` dont le filtre est celui par défaut, `Filter<serde_json::Value>`) ; adaptateur qui branche l'index de `rig` sur le port, en interne par `top_n_ids` (jamais `top_n`, la librairie n'impose aucun type de document). Les hôtes qui ne veulent voir que `rig` gardent ce chemin, comportement inchangé.
   @MemoryScopes::with_index (./memory_module.sdd) : un @MemoryLevel et un @SemanticIndex ; l'index de la portée de ce niveau. Un niveau sans index n'en a pas.
   @memory_embedding_text: une @Memory ; le texte à embeder, titre puis corps.
   @skill_embedding_text: un nom, une description et un corps ; le texte à embeder, nom, description puis corps.
 
 Returns:
-  @SemanticHit: l'identifiant (le nom, pour un skill) et le score (`f64`, croissant avec la similarité, celui de l'index), dans l'ordre de pertinence décroissante.
+  @SemanticHit: l'identifiant (le nom, pour un skill) et le score (`f64`, croissant avec la proximité, celui du port), dans l'ordre de pertinence décroissante ; c'est aussi le porteur que rend @SemanticSearch::search, sous la forme couples (score, identifiant).
   @memory_embedding_text et @skill_embedding_text : un texte non tronqué ; la limite d'entrée de l'@Embedder (../agents/embedder.sdd) s'applique à l'indexation, côté hôte, et le texte rendu est celui que l'hôte donne à l'index.
   Fonction Rhai `search(query, limit)` de chaque module Memory (`memory_user`, `memory_shared`, `memory_session`), niveaux en lecture seule compris : un tableau de maps `#{id, title, score}`, par ordre de pertinence, jamais le corps.
 
 Raises:
-  @ModulesError::NoIndex (rendu en erreur Rhai d'exécution, qui nomme le niveau) quand l'index de la portée est absent (`agent-sessions/modules#AC-12` : jamais un résultat vide) ; erreur Rhai d'exécution qui nomme `limit` quand `limit` n'est pas un entier au moins égal à 1 ; erreur Rhai qui nomme `query` quand `query` est vide ou blanche ; @ModulesError::Index quand l'index échoue (message de l'index sans la requête).
+  @ModulesError::NoIndex (rendu en erreur Rhai d'exécution, qui nomme le niveau) quand l'index de la portée est absent (`agent-sessions/modules#AC-12` : jamais un résultat vide) ; erreur Rhai d'exécution qui nomme `limit` quand `limit` n'est pas un entier au moins égal à 1 ; erreur Rhai qui nomme `query` quand `query` est vide ou blanche ; @ModulesError::Index quand le port échoue (le message du @SemanticSearchError, sans la requête).
   `limit` est un entier Rhai : un autre type (flottant, texte) n'atteint pas la fonction, Rhai le refuse à l'appel (« function not found »). Aucune surcharge n'est ajoutée (décision XP du développeur principal).
   Un identifiant que l'index rend et que le stockage ne connaît plus est ignoré (index en retard d'une suppression : l'hôte réindexe, la librairie ne devine rien) et ne compte pas dans le nombre de résultats demandé ; le nombre de résultats peut donc être inférieur à `limit`.
 
@@ -58,7 +64,11 @@ Must:
   Le titre vient du @MemoryStore (`get`), pas de l'index : la librairie ne stocke ni titre ni vecteur ni texte, et rend le titre à jour.
   L'accès suit la table des modules natifs comme tout le reste (`agent-sessions/modules#FR-4`) : l'agent qui n'a pas le niveau n'a pas le module, donc pas la fonction (`agent-sessions/modules#AC-10`). Aucun module natif nouveau, aucun changement de ./native.sdd.
   La librairie ne réindexe jamais d'elle-même (`agent-sessions#DEC-15` : un décorateur de stockage qui réindexe est écarté) : après `create`, `update` ou `delete` d'une Memory, le `search` ne reflète le changement qu'une fois l'hôte réindexé ; l'événement @EventKind::MemoryChanged (`agent-sessions/modules#FR-4`) est ce qui le prévient. La rustdoc de @SemanticIndex le dit.
-  Les fonctions sont synchrones et appellent l'index asynchrone par `vynil_core::rt::block_on` ; sur un runtime `current_thread`, elles rendent l'erreur explicite de `vynil-core` (même règle que ./memory_module.sdd).
+  Le port @SemanticSearch est la seule exigence de l'implémentat de l'hôte : il n'a rien de générique à rendre, aucune dépendance à
+    `rig-core` à ajouter et aucune erreur de `rig` à exprimer (`agent-sessions/modules#FR-16` amendée, `sebt3/lymaille#25`).
+    @SemanticSearch::search est synchrone — la librairie l'appelle depuis ses fonctions déjà synchrones ; l'adaptateur @SemanticIndex::from_rig
+    fait le @vynil_core::rt::block_on de l'index asynchrone de `rig` en interne, avec la règle de ./memory_module.sdd sur un runtime
+    `current_thread`, et conserve les garde-fous de l'@Embedder (`agent-sessions#DEC-15` amendée).
   Aucun événement, aucune erreur, aucun `Debug` ne porte le corps d'une Memory ni d'un skill ; le `Debug` de @SemanticIndex n'affiche rien de l'index.
   Sans la feature `embedder`, ni @SemanticIndex, ni `search`, ni `query` du tool `skill` ne sont compilés, et le module Memory est identique à celui d'aujourd'hui (`agent-sessions/agents#AC-8`).
 
@@ -107,12 +117,29 @@ Scenario: les textes à embeder
   When @memory_embedding_text et @skill_embedding_text sont appelés
   Then le premier contient `T` puis `C`, le second `N`, `D` puis `B`, dans cet ordre
 
+Scenario: un index d'hôte sans aucun type de rig
+  Given un implémentat de @SemanticSearch écrit dans la crate de test sans dépendre de `rig-core`, branché sur la portée utilisateur et fourni au tool `skill` pour les skills
+  When `memory_user::search` et le `query` du tool `skill` sont appelés
+  Then les résultats viennent de cet implémentat, avec identifiant ou nom, titre ou description et score (`agent-sessions/modules#FR-16` amendée)
+
+Scenario: une panne du port ne nomme pas la requête
+  Given un implémentat de @SemanticSearch dont la recherche échoue avec un message fixe
+  When une recherche d'un niveau de Memory s'exécute
+  Then l'erreur est @ModulesError::Index avec ce message et sans le texte de la requête
+
+Scenario: l'adaptateur rig se comporte comme avant
+  Given un index en mémoire de `rig` construit avec un @EmbedderModel sur un @TestEmbedder et indexé par l'hôte, branché par @SemanticIndex::from_rig
+  When `memory_user::search` est appelée avec la requête de la Memory proche
+  Then la Memory proche vient en première, comme avec le constructeur d'origine
+
 Scenario: sans la feature, la fonction n'existe pas
   Given la crate compilée sans la feature `embedder`
   When `memory_user` est construit
   Then il n'a pas de fonction `search` et @SemanticIndex n'existe pas
 
 Tasks:
+  [ ] #6 `sebt3/lymaille#25` (lot 0.5.0, `agent-sessions/modules#FR-16` amendée, `agent-sessions#DEC-15` amendée) : tests des trois Scenarios « port » ci-dessus vus échouer — l'implémentat de test n'importe aucun type de `rig` (un test dans `tests/` le vérifie aussi côté surface publique) — puis @SemanticSearch et @SemanticSearchError dans ./semantic.rs, @SemanticIndex::new prenant le port, @SemanticIndex::from_rig adaptateur (le `block_on` de l'index `rig` y est déplacé). Rupture assumée pour la 0.5.0 : l'ancien @SemanticIndex::new (index `rig`) devient @SemanticIndex::from_rig ; ./mod.rs et ../lib.rs ré-exportent le port sous la feature.
+  [ ] #7 `sebt3/lymaille#25` (suite de #6) : migrer les appelants et leurs tests — ./memory_module.rs et ../toolsets/native.rs (périmètre `Can modify`) passent par @SemanticIndex (forme inchangée pour eux), seuls leurs tests de branchement `rig` passent à @SemanticIndex::from_rig ; vérifier qu'aucune erreur, aucun `Debug`, aucun événement ne porte la requête via le nouveau chemin (`agent-sessions#CON-3`).
   [x] #1 Après ../agents/embedder.sdd #2 à #4 (le @TestEmbedder et le @EmbedderModel servent aux tests). Tests puis implémentation de @SemanticIndex et @SemanticHit : adaptateur sur `VectorStoreIndex::top_n_ids` avec `VectorSearchRequest::builder().query(..).samples(..)` ; masquer le type associé par un objet interne (`Arc<dyn ...>` sur un trait privé à futur boxé : exception documentée à la règle « sans objet dynamique » car `VectorStoreIndex` n'est pas utilisable en objet ; justifier l'unique `#[expect]` éventuel par la raison précise). Déclaration et ré-export sous `#[cfg(feature = "embedder")]` (./mod.rs, ../lib.rs) ; ajouter `./semantic.rs` à la Structure et `./semantic.sdd` aux References de ./modules.sdd.
   [x] #2 Tests puis implémentation de @memory_embedding_text et @skill_embedding_text (Scenario 8).
   [x] #3 Tests puis implémentation de `search` dans ./memory_module.rs (Scenarios 1 à 7) et de @MemoryScopes::with_index. Le seuil d'arguments du harnais interdit un sixième paramètre de @memory_module (`#[expect]` refusé, voir ./memory_module.sdd) : les index passent par @MemoryScopes. Mettre à jour ./memory_module.sdd (Accepts, Returns, Raises, Must) dans la même tâche.

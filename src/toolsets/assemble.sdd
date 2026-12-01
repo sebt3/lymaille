@@ -18,13 +18,17 @@ Returns:
   @Assembled: une @Presentation (modules de présentation, toolsets, skills) et la liste des toolsets en échec, avec la raison.
 
 Raises:
-  @ToolsetsError::InvalidToolset: le module d'un toolset ne s'évalue pas ; une dépendance déclarée n'existe pas dans les @Capabilities (feature non compilée, nom inconnu) ; un nom de toolset ou de skill est déjà pris ; un nom de toolset qui est celui d'un module natif (`../modules/native.sdd`, @NATIVE_MODULE_NAMES) ; un toolset en échec est retiré, les autres restent.
+  @ToolsetsError::InvalidToolset: le module d'un toolset ne s'évalue pas ; une dépendance déclarée n'existe pas dans les @Capabilities (feature non compilée, nom inconnu) ; un nom de toolset ou de skill est déjà pris ; un nom de toolset qui est celui d'un module natif (`../modules/native.sdd`, @NATIVE_MODULE_NAMES) ; un skill d'un toolset porte le nom réservé (`a skill name is reserved`, ./native.sdd @RESERVED_SKILL_NAME) ; un toolset en échec est retiré, les autres restent.
 
 Must:
   Les dépendances d'un toolset sont des noms de @Capabilities : elles lui sont accessibles à l'évaluation de son module, et seulement celles qu'il déclare ; elles n'apparaissent ni dans le scope, ni dans @Presentation, ni dans l'introspection, sans exception (`agent-sessions/toolsets#FR-2`, `AC-1`). Aucune dépendance ne devient présentée par le fait d'être déclarée.
   Le module d'un toolset est celui de ses fonctions publiques : les sous-modules d'import des dépendances, que l'export brut de Rhai expose, en sont retirés avant de le présenter (Observed in: spikes/rhai-1-25, `private_dependencies`).
   Un toolset dont une dépendance n'est pas disponible est en échec, pas présenté à moitié.
   Un toolset ne peut pas prendre le nom d'un module natif, quelle que soit la nature de la session : les onze noms de @NATIVE_MODULE_NAMES sont refusés (erreur `a name is a native module`, toolset retiré entier). Sans ce refus, le module natif remplacerait le toolset dans le moteur de session, qui enregistre les natifs après la présentation (`../scratchpad/engine.sdd`).
+  Un toolset dont un skill porte le nom réservé @RESERVED_SKILL_NAME (./native.sdd) est en échec entier, raison fixe
+    `a skill name is reserved` : les autres toolsets sont présentés et la construction de @SkillTool de la session réussit toujours.
+    Le refus de ./toolset.sdd côté constructeur ne suffit pas — une désérialisation antérieure à la règle peut amener le toolset
+    fautif ici (`agent-sessions/toolsets#FR-18`, `AC-21`, `sebt3/lymaille#24`).
   Les skills d'un toolset sont présentés avec lui (nom, description, nom du toolset) ; ceux d'un toolset en échec ne le sont pas.
   Aucune E/S ; l'évaluation du module n'ouvre aucune connexion.
 
@@ -32,6 +36,7 @@ Depends on:
   ./toolset.sdd
   ./toolset_context.sdd
   ./error.sdd
+  ./native.sdd (la seule constante @RESERVED_SKILL_NAME)
   ../scratchpad/presentation.sdd
   ../scratchpad/capabilities.sdd
   ../scratchpad/engine.sdd
@@ -52,6 +57,11 @@ Scenario: un toolset qui prend le nom d'un module natif est refusé entier
   Given un toolset nommé `todo` (ou `delegate`, `contexts`, ... : les onze noms natifs) et un autre toolset `other`
   When ils sont assemblés, quelle que soit la nature de la session
   Then le toolset natif est signalé en échec (`a name is a native module`), `other` est présenté seul, et le module natif n'est jamais remplacé
+
+Scenario: un toolset avec un skill au nom réservé tombe seul
+  Given deux toolsets dont l'un, construit par désérialisation (chemin hors constructeur), porte un skill nommé `rhai-pad`
+  When ils sont assemblés
+  Then le toolset fautif est signalé (`a skill name is reserved`), l'autre est présenté et @SkillTool::new de la session réussit (`agent-sessions/toolsets#AC-21`)
 
 Scenario: dépendance indisponible
   Given un toolset qui dépend d'un module absent des @Capabilities, par exemple `k8s` sans la feature
@@ -78,3 +88,4 @@ Tasks:
   [x] #1 Tests puis implémentation.
       Validé le 2026-10-30 (validator, mutations manuelles) sous `scripts/check` complet. Posé à l'implémentation : @assemble reçoit les @ScratchpadLimits (et non un moteur) pour construire @base_engine ; le @ResolvedContext est reçu mais non lu à l'évaluation d'un module (`session_context()` se lit à l'appel, `native.sdd`) ; un nom de toolset égal à un module accordé, ou un skill de même nom dans deux toolsets, met le toolset en échec entier ; @Assembled::into_grants permet d'ajouter les groupes.
   [x] #2 Mécanisme du retrait des sous-modules d'import, mesuré le 2026-10-30 (Observed in: spikes/rhai-1-25, `strip_submodules`, rhai 1.25.1) : `Module` n'a pas de retrait public (`iter_script_fn` est `pub(crate)`) ; remplacer chaque sous-module par un `Module::new()` vide (`set_sub_module`) suffit : les fonctions publiques du toolset marchent toujours (leur environnement capture l'import), `d::secret()` appelé par le LLM échoue (« Module not found »), et le contenu de la dépendance disparaît des métadonnées. Reste dans l'export brut une entrée vide `"d": {}` (l'alias de l'`import`, non le nom du module) : @assemble ne peut pas la supprimer : l'introspection (../scratchpad/introspect.sdd) devra écarter les modules vides (à vérifier, non mesuré). À revérifier sur rhai 1.27.0.
+  [ ] #6 `sebt3/lymaille#24` (lot 0.5.0, `agent-sessions/toolsets#FR-18`, `AC-21`) : dépend de ./native.sdd #7 et ./toolset.sdd #6 — test du Scenario « un toolset avec un skill au nom réservé tombe seul » (toolset fautif obtenu par désérialisation d'un JSON portant le skill), puis contrôle dans @assemble avant présentation, raison fixe `a skill name is reserved`, toolset retiré entier ; vérifier dans le même test que @SkillTool::new des skills présentés réussit.

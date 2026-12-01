@@ -28,7 +28,7 @@ Accepts:
   @SessionState::with_kind: un @SessionKind (`Work`, `Config` ou `Sub`) ; rend l'état modifié. @SessionState::with_parent: l'@SessionId de la session parente ; rend `SessionResult<Self>` et refuse (@SessionError::NotSubSession) une session qui n'est pas de nature `Sub`. @SessionState::set_inspection_target: un @InspectionTargetRef optionnel (`Definition` : nom de l'agent et nom du ToolsetContext ; `Session` : un @SessionId) ; réservé à une session `Config`.
   @SessionState::to_json: produit le texte JSON.
   @SessionState::from_json: lit un texte JSON.
-  Mutateurs `pub(crate)` pour la boucle de tour (`../runtime/turn.sdd`) : @SessionState::push_message (un @Message ajouté à l'historique) ; @SessionState::push_user_during_turn (le texte d'un message reçu pendant un tour ; rend `SessionResult<()>`, @SessionError::PendingToolCall tant qu'un appel attend son résultat, historique inchangé) ; @SessionState::push_segment (un @Segment, qui devient le segment courant) ; @SessionState::set_pad (variables et sources de fonctions du scratchpad, qui remplacent celles de l'état) ; @SessionState::add_tokens (des @TokenCounters ajoutés aux compteurs, avec saturation) ; @SessionState::record_signals (un @TurnId et ses @RunSignals, qui remplacent l'éventuel enregistrement du même tour).
+  Mutateurs `pub(crate)` pour la boucle de tour (`../runtime/turn.sdd`) : @SessionState::push_message (un @Message et l'@Timestamp de son ajout, horodatage de `../session/history.sdd` #5) ; @SessionState::push_user_during_turn (le texte d'un message reçu pendant un tour et son @Timestamp ; rend `SessionResult<()>`, @SessionError::PendingToolCall tant qu'un appel attend son résultat, historique inchangé) ; @SessionState::push_segment (un @Segment, qui devient le segment courant) ; @SessionState::set_pad (variables et sources de fonctions du scratchpad, qui remplacent celles de l'état) ; @SessionState::add_tokens (des @TokenCounters ajoutés aux compteurs, avec saturation) ; @SessionState::record_signals (un @TurnId et ses @RunSignals, qui remplacent l'éventuel enregistrement du même tour).
 
 Returns:
   @SessionState: identifiant, version de format (@FormatVersion), @History, segments (@Segment, dans l'ordre), variables (nom → @TaggedValue),
@@ -111,7 +111,7 @@ Scenario: mineure plus récente avec champ inconnu
 Scenario: l'état réécrit porte le format courant
   Given un document JSON de format 1.9 portant un champ inconnu
   When il est lu puis sauvegardé à nouveau
-  Then le document sauvegardé a le format courant, 1.1 depuis la 0.2.0, et aucun champ inconnu
+  Then le document sauvegardé a le format courant (@FormatVersion::CURRENT, 1.2 depuis la 0.5.0) et aucun champ inconnu
 
 Scenario: la date de création absente vaut l'époque Unix
   Given un document JSON minimal de format 1.0 sans date de création
@@ -173,3 +173,4 @@ Scenario: effacer la cible d'inspection
   When la cible est posée à None
   Then il n'a plus de cible
   [x] #8 Mutateurs publics `set_todo`, `set_watchers` et `set_run_handles` (listes de valeurs JSON opaques) sur @SessionState (Décision du 2026-10-31 (accord du développeur principal), lot Q1) : l'hôte, qui possède la todo, les watchers et le registre des runs, les renseigne avant `save` et les relit par les accesseurs après `restore_session` (`session` FR-2, `delegation` FR-14, AC-10) ; la librairie ne relie pas ces domaines. Scenario : un état dont les trois listes sont posées survit à une sauvegarde et à une relecture identiques ; la version de format ne change pas.
+  [ ] #12 `sebt3/lymaille#26` (lot 0.5.0, `agent-sessions/session#FR-19`) : dépend de ../session/history.sdd #5 — les mutateurs `pub(crate)` @SessionState::push_message et @SessionState::push_user_during_turn prennent l'@Timestamp en argument et le transmettent à l'historique ; test de l'aller-retour d'un état dont les messages portent des instants, et d'un état du format antérieur relu sans instants puis réécrit en 1.2 (avec ./format.sdd #4).

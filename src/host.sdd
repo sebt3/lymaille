@@ -1,0 +1,96 @@
+Spec: host
+
+Purpose:
+  Façade de montage de session pour l'hôte : construit une session complète à partir de ce que seul l'hôte possède — modules et
+    outils natifs selon la nature, `session_context()`, prompt système rendu, définitions d'outils du segment, compaction — pour que
+    l'oubli d'une brique devienne une erreur visible et non une dégradation silencieuse (`agent-sessions/session#FR-20`,
+    `sebt3/lymaille#28`). Fichier posé à la racine de `src/`, hors de `runtime` dont la frontière interdit de dépendre de `toolsets`
+    et `modules` (./runtime/runtime.sdd). Les briques actuelles restent publiques pour un hôte qui compose à la main.
+
+Owns:
+  ./host.rs
+
+References:
+  ../lymaille.sdd
+  ../dsd/agent-sessions/session.md
+  ./lib.sdd
+  ./runtime/runtime.sdd
+  ./toolsets/toolsets.sdd
+  ./modules/modules.sdd
+
+Depends on:
+  ./runtime/turn.sdd
+  ./runtime/restore.sdd
+  ./runtime/definition.sdd
+  ./session/session.sdd (rôles des specs enfants : état, store, événements, horloge, tool natif)
+  ./toolsets/assemble.sdd
+  ./toolsets/selection.sdd
+  ./toolsets/compat.sdd
+  ./toolsets/template.sdd
+  ./toolsets/native.sdd
+  ./toolsets/toolset_context.sdd
+  ./modules/native.sdd
+  ./modules/memory_module.sdd
+  ./agents/definition.sdd
+  ./agents/inference.sdd
+  ./agents/summarizer.sdd
+  ./agents/profile.sdd
+  ./context/strategy.sdd
+  ./context/budget.sdd
+  ./scratchpad/engine.sdd
+  ./scratchpad/run.sdd
+
+Exposes:
+  @SessionHost
+  @SessionHost::new
+  @SessionHost::runner
+  @SessionHost::restore_runner
+
+Accepts:
+  @SessionHost::new : une @AgentDefinition, un @ResolvedContext et le @SessionMeta de la session, les @Capabilities (modules des features compilées, modules MCP résolus par l'hôte, modules de l'hôte), les @MemoryScopes des niveaux que l'hôte donne, un fournisseur d'inférence (@InferenceProvider), le @ResolvedProfile du modèle, une @Clock partagée, un @EventSink et le @Redactor de la session ; constructeurs chaînés : le @SessionStore, les éléments d'une @TurnConfig (budget, plafond d'itérations, délai d'overrun, porte de tour de l'hôte), une @CompactionStrategy explicite, et sous la feature `embedder` le @SemanticIndex des skills.
+  @SessionHost::runner : un @SessionState neuf que l'hôte a construit par @SessionState::new ; rend un @TurnRunner tout monté, prêt pour @TurnRunner::run_turn.
+  @SessionHost::restore_runner : un @RestoredSession rendu par @restore_session ; rend le même @TurnRunner, reçu avec l'état restauré et le @SegmentContext courant — c'est ce runner qui ouvre le segment `Restore` quand le contexte a changé (../runtime/turn.sdd, `agent-sessions/session#FR-11`).
+
+Returns:
+  @SessionHost::runner et @SessionHost::restore_runner : un @TurnRunner monté, ou @ToolsetsError::Incompatible quand le contexte ne satisfait pas les exigences des toolsets de l'agent (règle de l'agent principal de `agent-sessions/toolsets#FR-4`, ../toolsets/compat.sdd) ; rien n'est alors monté ni enregistré.
+
+Must:
+  Le montage est complet par construction (`agent-sessions/session#FR-20`, `AC-18`) : la requête annonce @rhai_pad_definition (../runtime/definition.sdd) et @skill_definition ; @SkillTool est enregistré par @TurnRunner::with_native_tool ; @session_context_registration est enregistré dans le moteur ; le prompt du @SegmentContext est le texte rendu par @render_prompt (../toolsets/template.sdd), jamais le gabarit brut ; le profil du segment est le @ResolvedProfile fourni.
+  Les modules présentés au moteur sont exactement ceux que @native_modules (../modules/native.sdd) donne à la nature de la session, aux côtés de la @Presentation des toolsets que @assemble produit pour ceux que @select_toolsets a retenus ; la façade n'en ajoute ni n'en retire aucun (`agent-sessions/modules#FR-4`).
+  Sans @CompactionStrategy fournie, la compaction est la stratégie par défaut avec @ProviderSummarizer branché sur le fournisseur et le profil déjà donnés ; une stratégie fournie est utilisée telle quelle. Un hôte qui ne branche rien n'échoue plus sur les sessions longues sans l'avoir demandé (`sebt3/lymaille#28`).
+  Chaque élément que le corps de @builtin_rhai_pad_skill cite répond dans une session montée par la façade ; une façade qui ne peut pas monter un élément le dit en échec de montage plutôt que de laisser le skill intégré le citer pour rien (`agent-sessions/session#FR-20`).
+  Aucune E/S propre, aucune horloge en direct : tout passe par les traits et objets fournis (`agent-sessions#CON-1`, `agent-sessions#NFR-1`).
+  La façade ne fait qu'appeler les API publiques des specs qu'elle assemble : aucune brique n'est gelée ni remplacée, un hôte qui compose à la main garde chaque pièce (../toolsets/toolsets.sdd, ./runtime/runtime.sdd).
+
+Must not:
+  Lancer un tour ou une session elle-même : elle rend un @TurnRunner et l'hôte lance.
+  Enregistrer `delegation` ni brancher des sous-agents : la table de @native_modules d'un sous-agent ne contient jamais `delegate` et le montage des délégations reste l'affaire du @SubagentLauncher de l'hôte (./delegation/run.sdd).
+
+Scenario: une session montée par la façade est complète pour chaque nature
+  Given un agent défini avec des toolsets, un contexte résolu et des @Capabilities, pour chaque nature `Work`, `Config` et `Sub`
+  When un runner est monté par @SessionHost::runner et qu'un tour s'exécute avec un fournisseur scripté
+  Then la requête annonce `rhai_pad` et `skill`, le prompt envoyé est rendu (il nomme les skills, sans accolades de gabarit), et les modules présentés sont exactement ceux de la table de la nature (`agent-sessions/session#AC-18`)
+
+Scenario: session_context répond dans une session montée
+  Given un runner monté par la façade et un fournisseur scripté qui appelle `rhai_pad` avec le script `session_context()`
+  When le tour s'exécute
+  Then le résultat d'outil porte les paramètres du contexte résolu et le tour se termine valide
+
+Scenario: chaque élément cité par le skill intégré répond
+  Given une session montée par la façade avec un toolset portant un skill et un document annexe
+  When les appels décrits par le corps de @builtin_rhai_pad_skill sont exécutés dans cette session
+  Then chacun répond comme le texte l'annonce (`agent-sessions/session#AC-18`)
+
+Scenario: un contexte qui ne satisfait pas les exigences refuse le montage
+  Given un agent dont un toolset exige un rôle que le contexte ne lie pas
+  When @SessionHost::runner est demandé
+  Then l'erreur est @ToolsetsError::Incompatible et aucun runner n'est rendu
+
+Scenario: la restauration par la façade apporte le contexte courant
+  Given une session sauvegardée montée par la façade, relue par @restore_session, et un prompt re-rendu différent
+  When @SessionHost::restore_runner est demandé puis un tour exécuté
+  Then la requête porte le prompt courant et un segment `Restore` s'ajoute (../runtime/turn.sdd, `agent-sessions/session#AC-16`)
+
+Tasks:
+  [ ] #1 Lot 0.5.0 (`agent-sessions/session#FR-20`, `AC-18`, `sebt3/lymaille#28`) : relecture du contrat par le développeur principal (nouvelle surface publique, module `host`), puis déclaration de ./host.rs dans ./lib.rs (./lib.sdd #3), tests des Scenarios ci-dessus vus échouer, implémentation. L'issue n'est pas attendue pour la 0.5.0 de miryad-core : cette tâche ne bloque pas les autres tranches du lot.
+  [ ] #2 À la livraison, vérifier que le test « la façade n'oublie rien » est discriminant : retirer une brique du montage (skill non enregistré, prompt gabarit, un module natif absent) doit rendre rouge le Scenario correspondant ; mutations à la main par le validator, fichier restauré.

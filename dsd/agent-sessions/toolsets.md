@@ -127,13 +127,16 @@ uniquement) s'appliquent.
 - **FR-18 - MUST:** Le tool natif `skill` lit les skills sans passer par Rhai : sans argument, il liste les skills disponibles
   (nom et description) ; avec un nom, il rend le corps rendu du skill ; avec un nom et un nom de document, il rend ce
   document annexe. Un skill intégré, toujours disponible, enseigne l'usage de `rhai_pad`, l'introspection et les limites
-  de `agent-sessions#CON-4`. Le corps d'un skill et chaque document annexe tiennent dans le plafond de rendu de
+  de `agent-sessions#CON-4`. Son nom est réservé, comme les noms de modules natifs : un toolset ne peut pas porter un skill de ce
+  nom — refusé à l'enregistrement du toolset comme à l'assemblage, où seul le toolset fautif est retiré — et l'outil `skill` de la
+  session se construit toujours. Le corps d'un skill et chaque document annexe tiennent dans le plafond de rendu de
   `agent-sessions/scratchpad#FR-5` : un dépassement est refusé à l'enregistrement du toolset, ce qui garde valable la
   réserve `T` de `agent-sessions/context-window#FR-2`. Sous la feature `embedder` (`agent-sessions#NFR-5`), un argument `query` (et un nombre maximal de
   résultats) lance la recherche sémantique des skills (`agent-sessions/modules#FR-15`) : nom, description et score, jamais le corps ; sans index fourni par
   l'hôte pour les skills, une erreur explicite (`agent-sessions/modules#FR-16`). Sans la feature, l'argument n'existe pas.
-    - **Source:** user instruction, 2026-10-25 ; agent-sessions#DEC-1 ; user instruction, 2026-11-22 (recherche sémantique par le tool `skill`)
-    - **Verified by:** `AC-11`, `agent-sessions/modules#AC-11`
+    - **Source:** user instruction, 2026-10-25 ; agent-sessions#DEC-1 ; user instruction, 2026-11-22 (recherche sémantique par le tool `skill`) ;
+      nom du skill intégré réservé, `sebt3/lymaille#24`, 2026-12-01
+    - **Verified by:** `AC-11`, `AC-21`, `agent-sessions/modules#AC-11`
 
 - **FR-19 - MUST:** Un agent de configuration reçoit trois familles de modules, que sa nature de session lui donne (`agent-sessions#BR-2`, `DEC-16`) :
   `contexts` (`check(agent, contexte)` rend les écarts de compatibilité structurelle ; `resolve(agent, contexte)` rend les valeurs (défauts des toolsets de l'agent compris)
@@ -172,10 +175,12 @@ uniquement) s'appliquent.
 
 - **FR-23 - SHOULD:** Un hôte lit, sans passer par la sérialisation, le nom d'un type de contexte et celui d'un contexte, la
   version minimale d'une exigence de type (pour afficher à un humain ce qu'un toolset exige avant sa promotion), et le niveau
-  (utilisateur ou partagé) d'un brouillon que son stockage connaît. Ces accès sont en lecture seule, sans changement de
-  sérialisation ; le niveau d'un brouillon est facultatif (un stockage qui ne le distingue pas ne le pose pas).
-    - **Source:** `sebt3/lymaille#13` points 1, 4 et 5, 2026-11-17
-    - **Verified by:** `AC-18`
+  (utilisateur ou partagé) d'un brouillon que son stockage connaît, ainsi que les liaisons de rôle (rôle → référence) du
+  ToolsetContext, que l'hôte doit pouvoir résoudre sans dépendre de la forme sérialisée. Ces accès sont en lecture seule, sans changement de
+  sérialisation ; le niveau d'un brouillon est facultatif (un stockage qui ne le distingue pas ne le pose pas) ; les références de
+  rôle ne sortent jamais vers ce qui atteint le modèle.
+    - **Source:** `sebt3/lymaille#13` points 1, 4 et 5, 2026-11-17 ; liaisons de rôles, `sebt3/lymaille#27`, 2026-12-01
+    - **Verified by:** `AC-18`, `AC-22`
 
 - **FR-24 - SHOULD:** Un skill se rend en texte `SKILL.md` (frontmatter puis corps) de façon symétrique à sa lecture (FR-7) :
   relire le texte rendu d'un skill sans document annexe rend un skill identique. Les documents annexes ne font pas partie du texte :
@@ -246,6 +251,11 @@ uniquement) s'appliquent.
 - **AC-19:** Pour un skill sans document annexe, relire le texte qu'il rend donne un skill égal, y compris quand le corps contient une
   ligne `---` ou des fins de ligne CRLF ; un champ facultatif absent n'apparaît pas dans le texte.
 - **AC-20:** Un contexte qui liste les toolsets `a` et `b` donne `a` et `b` à l'agent principal ; un sous-agent restreint à `a` ne voit que `a` ; un sous-agent restreint à `a` et `c` (absent du contexte) ne voit que `a` et l'écart est signalé ; aucun toolset hors de la liste du contexte n'est visible, quelle que soit la définition de l'agent.
+- **AC-21:** Un toolset portant un skill nommé `rhai-pad` est refusé à l'enregistrement avec un message qui nomme la règle du nom
+  réservé ; à l'assemblage d'un toolset fautif parvenu par un chemin qui contourne le constructeur (par exemple une désérialisation
+  antérieure à la règle), seul ce toolset est en échec, l'autre est présenté et l'outil `skill` de la session se construit.
+- **AC-22:** Un contexte portant deux rôles rend les deux couples (rôle, référence) dans l'ordre des liaisons, y compris après un
+  aller-retour de sérialisation ; le contexte résolu ne porte toujours que les noms des rôles.
 
 ## Réalisation SpecDD
 

@@ -104,13 +104,17 @@ d'extension pour les modules fournis par l'hôte.
     - **Source:** user instruction, 2026-11-20
     - **Verified by:** `AC-11`
 
-- **FR-16 - MUST:** La recherche s'appuie sur `VectorStoreIndex` de `rig` (`agent-sessions#DEC-15`) : l'hôte fournit à la librairie, par portée de
-  Memory et pour les skills, un index qu'il a construit avec le modèle d'embedding de son choix et qu'il maintient. La librairie interroge l'index
-  par identifiants (elle n'impose aucun type de document), relit titre ou nom auprès du stockage de l'hôte et ne stocke aucun vecteur
+- **FR-16 - MUST:** La recherche s'appuie sur un port propre à la librairie, utilisable en objet dynamique et réduit à ce qu'elle
+  consomme : une requête texte et un nombre maximal de résultats donnent des couples (score, identifiant), le score croissant avec la
+  proximité ; l'erreur du port ne porte pas la requête. L'hôte fournit une implémentation du port par portée de Memory et pour les
+  skills, qu'il a construite et qu'il maintient ; `VectorStoreIndex` de `rig` n'est qu'un adaptateur de ce port, qui conserve les
+  garde-fous de l'`Embedder`. La librairie interroge le port par identifiants (elle n'impose aucun type de document et n'exige
+  d'aucun implémentat une dépendance à `rig-core`), relit titre ou nom auprès du stockage de l'hôte et ne stocke aucun vecteur
   (`agent-sessions#CON-1`). Elle fournit le texte à embeder pour une Memory (titre et corps) et pour un skill (nom, description et corps), borné par
   la politique de troncature de `agents` FR-14, mais ne réindexe rien d'elle-même : à chaque changement d'une Memory ou d'un skill, l'hôte réindexe
-  explicitement. Un index absent pour une portée donne une erreur Rhai explicite, pas un résultat vide.
-    - **Source:** user instruction, 2026-11-20
+  explicitement. Un port absent pour une portée donne une erreur Rhai explicite, pas un résultat vide.
+    - **Source:** user instruction, 2026-11-20 ; amendé le 2026-12-01 : port propre à la place de `VectorStoreIndex` de `rig` comme
+      contrat de l'hôte, adaptateur `rig` conservé (`sebt3/lymaille#25`, `DEC-15` amendé)
     - **Verified by:** `AC-10`, `AC-11`, `AC-12`
 
 ## Questions ouvertes

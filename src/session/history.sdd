@@ -16,16 +16,17 @@ Exposes:
   @History
 
 Accepts:
-  @History::push: un @Message.
-  @History::push_user_during_turn: le texte d'un message utilisateur reçu pendant un tour.
+  @History::push: un @Message et l'@Timestamp de son ajout.
+  @History::push_user_during_turn: le texte d'un message utilisateur reçu pendant un tour et l'@Timestamp de son ajout.
   @Message: `System`, `User`, `Assistant` (texte, @Reasoning optionnel, @ToolCall), `ToolResult` (identifiant d'appel, nom de tool, contenu
     tel que reçu par le modèle, taille d'origine si tronqué), `Boundary` (@BoundaryKind) et `Discarded` (@DiscardCause, @Reasoning optionnel).
+    Chaque variante porte un instant optionnel (@Timestamp), posé par les API d'ajout et lu par un accesseur en lecture seul.
   @DiscardCause: `Empty` (réponse sans texte ni appel d'outil) ou `Truncated` (réponse coupée par la limite de sortie, sans texte ni appel d'outil) ; se sérialise en `empty` et `truncated`.
   @ToolCall: identifiant, nom du tool, arguments JSON.
   @Reasoning: l'émetteur (identifiant du fournisseur ou du modèle qui seul peut le rejouer) et le texte.
 
 Returns:
-  @History::messages: les messages dans l'ordre d'ajout.
+  @History::messages: les messages dans l'ordre d'ajout, chacun avec l'instant posé à son ajout (absent pour une session antérieure à l'horodatage).
   @History::pending_tool_calls: les identifiants des appels d'outil de l'assistant qui n'ont pas encore de résultat.
 
 Raises:
@@ -41,10 +42,15 @@ Must:
   Les contenus et le raisonnement sont conservés tels quels, sans réécriture.
   Un message `Discarded` garde, pour l'audit et le diagnostic, le raisonnement d'une réponse que la boucle de tour a écartée (`agent-sessions/session#FR-16`) : il ne porte ni texte ni appel d'outil, n'est jamais une partie de la conversation que le modèle a produite, ne crée aucun appel en attente et n'en retire aucun. Les consommateurs de l'historique qui bâtissent une requête, rejouent un raisonnement ou résument l'ont pour absent (voir les specs qui les possèdent).
   Se sérialise et se désérialise à l'identique ; les appels en attente se recalculent depuis les messages (aucun état caché).
+  Chaque message ajouté porte l'instant que l'API d'ajout a reçu ; l'aller-retour de sérialisation le conserve et un historique
+    écrit avant l'horodatage se relit avec des messages sans instant, puis se réécrit sans en inventer (`agent-sessions/session#FR-19`,
+    règle des champs optionnels de `FR-10`). L'instant n'est pas un contenu de message : les consommateurs qui bâtissent une
+    requête, rejouent un raisonnement ou estiment des tokens l'ignorent (specs consommatrices).
 
 Depends on:
   ./segment.sdd
   ./error.sdd
+  ../clock.sdd
   serde
   serde_json
 
@@ -92,7 +98,18 @@ Scenario: un résultat pour un appel inconnu ne change rien
   When un résultat pour l'appel inconnu `c9` est ajouté
   Then il est ajouté et `c1` reste en attente
 
+Scenario: l'instant d'ajout est conservé
+  Given trois messages ajoutés avec les instants 10, 20 et 30
+  When l'historique est sérialisé puis relu
+  Then les trois messages portent 10, 20 et 30 dans l'ordre de leur ajout
+
+Scenario: un historique sans horodatage se relit
+  Given un JSON d'historique écrit avant l'horodatage
+  When il est relu puis sérialisé
+  Then aucun message ne porte d'instant et aucun instant n'est écrit
+
 Tasks:
+  [ ] #5 `sebt3/lymaille#26` (lot 0.5.0, `agent-sessions/session#FR-19`, `AC-17`) : tests des deux Scenarios d'horodatage ci-dessus vus échouer, puis implémentation — instant optionnel sur chaque variante de @Message (accesseur en lecture, écriture réservée aux API d'ajout), @Timestamp ajouté aux signatures de @History::push et @History::push_user_during_turn (rupture assumée pour la 0.5.0, même famille que @SessionState::new qui prend déjà un @Timestamp). La version de format est portée par ./format.sdd #4 ; les mutateurs de ../session/state.sdd #12 prennent l'instant en argument.
   [x] #4 Variante `Discarded` et type @DiscardCause (lot 0.2-A1, `agent-sessions/session#FR-16`) : tests puis implémentation. Une variante ajoutée à une énumération `#[non_exhaustive]` de la crate oblige les `match` internes à la traiter : ils sont listés dans les specs de ../runtime/turn.sdd, ../context/strategy.sdd, ../context/replay.sdd, ../agents/inference.sdd et ../agents/rig.sdd.
       Validé le 2026-11-04 (validator : `scripts/check` complet vert, `specdd lint` vert ; mutants complets sans survivant sur les six fichiers ; turn.rs en mutants ciblés sur les lignes du diff — le mutant du compteur de complétion a fait durcir le test `a_discarded_response_counts_zero_in_the_usage`).
   [x] #3 Test du Scenario « unknown call » ci-dessus (comportement déjà en place).

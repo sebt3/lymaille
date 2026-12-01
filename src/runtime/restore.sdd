@@ -13,6 +13,7 @@ References:
   ../session/format.sdd
   ../session/notice.sdd
   ../scratchpad/run.sdd
+  ./turn.sdd
 
 Exposes:
   @restore_session
@@ -34,7 +35,10 @@ Must:
   Une définition de fonction qui ne compile plus, ou qui appelle une API disparue d'un toolset, n'empêche pas la restauration du reste : elle est signalée dans les messages système (`session#FR-3`, `AC-2`) et ses variables, ainsi que le reste du scope, sont restaurés ; une closure ou un pointeur de fonction sauvegardé n'existe pas et est signalé par l'avertissement du pad.
   Aucun script n'est rejoué, aucun appel MCP ni modèle n'est fait, aucun tour n'est ouvert : le @TurnGate n'est pas pris.
   Les messages système ne portent que des noms, des empreintes et des versions, jamais du contenu de session ni de secret (`agent-sessions#CON-3`).
-  L'état n'est pas modifié ni réécrit : la sauvegarde reste celle de la fin du tour précédent.
+  L'état n'est pas modifié ni réécrit : la sauvegarde reste celle de la fin du tour précédent. @restore_session n'ouvre aucun segment
+    de restauration et n'ajoute aucune frontière : un @SegmentContext (../session/segment.sdd) n'est pas une de ses entrées ; le
+    rafraîchissement du contexte courant et l'ouverture éventuelle du segment `Restore` ont lieu au premier @TurnRunner::new
+    reçu avec cet état (`agent-sessions/session#FR-11`, ./turn.sdd, `sebt3/lymaille#23`).
   Aucune E/S propre (tout par le @SessionStore), aucune horloge, aucune panique.
 
 Depends on:
@@ -69,3 +73,4 @@ Tasks:
   [x] #1 Tests puis implémentation (lot S1), variante `UnknownSession` dans ../session/error.sdd (domaine `session`), déclaration dans ./mod.rs et ré-export dans ../lib.rs.
   [x] #2 Scenario « une fonction dont une API a disparu » (lot S1, décision du 2026-10-31) : dépend de ../scratchpad/run.sdd #15 et de ../session/notice.sdd #P6.
   [x] #3 Test relevé à la validation de S1 (2026-10-31) : le Scenario « rien n'est modifié » est asserté (fait) ; le contrôle explicite de format de `restore_session`, inatteignable, est retiré avec son code (décision du 2026-10-31).
+  [ ] #4 `sebt3/lymaille#23` (lot 0.5.0) : consignation de frontière, sans code ici — le rafraîchissement du contexte à la restauration et le segment `Restore` appartiennent à ./turn.sdd #13 ; vérifier à la validation de cette tâche qu'aucune implémentation ne s'est glissée dans ./restore.rs (le Scenario « rien n'est modifié » doit rester vert sans changement).
