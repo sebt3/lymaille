@@ -9,6 +9,7 @@
 use rhai::module_resolvers::StaticModuleResolver;
 use rhai::{Module, Scope, Shared};
 
+use super::native::RESERVED_SKILL_NAME;
 use super::{ResolvedContext, Toolset, ToolsetsError};
 use crate::modules::native::NATIVE_MODULE_NAMES;
 use crate::scratchpad::{
@@ -135,6 +136,13 @@ fn present(
     if NATIVE_MODULE_NAMES.contains(&toolset.name()) {
         return Err(failure(toolset, "a name is a native module", String::new()));
     }
+    if toolset
+        .skills()
+        .values()
+        .any(|skill| skill.name() == RESERVED_SKILL_NAME)
+    {
+        return Err(failure(toolset, "a skill name is reserved", String::new()));
+    }
     let presented_module = PresentedModule::new(toolset.name(), Shared::new(module))
         .ok_or_else(|| failure(toolset, "the name is not a module name", String::new()))?;
     let presented_toolset = PresentedToolset::new(toolset.name(), toolset.description())
@@ -167,7 +175,10 @@ mod tests {
         Scratchpad, ScratchpadEngine, ScratchpadLimits, ScriptErrorClass,
     };
     use crate::session::{CancelHandle, EventSink, RecordingSink, Redactor, SessionId};
-    use crate::toolsets::{ResolvedContext, Skill, Toolset, ToolsetContext, ToolsetsError};
+    use crate::toolsets::{
+        ResolvedContext, SessionMeta, Skill, SkillTool, Toolset, ToolsetContext, ToolsetsError,
+        builtin_rhai_pad_skill,
+    };
 
     /// A toolset named `name` over the source text `source`.
     fn toolset(name: &str, source: &str) -> Toolset {
@@ -543,6 +554,81 @@ mod tests {
             toolsets.first().map(PresentedToolset::description),
             Some("the toolset fine")
         );
+    }
+
+    // Scenario: un toolset avec un skill au nom réservé tombe seul
+    #[test]
+    fn toolset_with_a_skill_carrying_the_reserved_name_fails_whole() {
+        // The faulty toolset comes from deserialization, the path outside the constructors: a document written before the
+        // rule can still carry the reserved skill name (`agent-sessions/toolsets#AC-21`).
+        let faulty: Toolset = serde_json::from_value(serde_json::json!({
+            "name": "legacy",
+            "description": "a toolset written before the rule",
+            "version": "1.0.0",
+            "source": "fn f() { 1 }",
+            "skills": {"rhai-pad": {
+                "name": "rhai-pad",
+                "description": "mine is mine",
+                "body": "not the built-in one",
+                "metadata": {},
+                "annexes": {}
+            }},
+            "requirements": {},
+            "params": {},
+            "roles": {},
+            "dependencies": []
+        }))
+        .expect("a document written before the rule deserializes");
+        let fine_skill = Skill::new(
+            "fine-skill".to_owned(),
+            "the skill fine-skill".to_owned(),
+            "a body".to_owned(),
+        )
+        .expect("a valid skill builds");
+        let fine = toolset("fine", "fn g() { 1 }")
+            .with_skill(fine_skill.clone())
+            .expect("a distinct skill is accepted");
+
+        let assembled = run_assemble(&[faulty, fine], &capabilities());
+        assert_eq!(
+            failed_names(&assembled),
+            ["legacy"],
+            "the faulty toolset falls alone"
+        );
+        let reason = assembled.failures().first().expect("a failure").to_string();
+        assert!(
+            reason.contains("a skill name is reserved"),
+            "the reason names the reserved-name rule: {reason}"
+        );
+        assert_eq!(
+            module_names(&assembled),
+            ["fine"],
+            "the other toolset is presented"
+        );
+        let skills: Vec<&str> = assembled
+            .presentation()
+            .skills()
+            .iter()
+            .map(PresentedSkill::name)
+            .collect();
+        assert_eq!(skills, ["fine-skill"], "the reserved skill is never presented");
+
+        // the `skill` tool of the session builds over the presented skills (AC-21)
+        let _tool = SkillTool::new(
+            vec![("fine".to_owned(), fine_skill)],
+            builtin_rhai_pad_skill(&ScratchpadLimits::new()).expect("the built-in skill builds"),
+            context(),
+            SessionMeta::new(
+                "main".to_owned(),
+                "2026-12-01T09:00:00Z".to_owned(),
+                vec![("fine".to_owned(), "Fine".to_owned())],
+                vec!["fine".to_owned()],
+                None,
+            ),
+            8_000,
+            Arc::new(Redactor::new()),
+        )
+        .expect("the skill tool of the session builds");
     }
 
     #[test]

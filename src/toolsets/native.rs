@@ -19,8 +19,14 @@ use crate::modules::{ModulesError, SemanticIndex};
 use crate::scratchpad::{ScratchpadLimits, ScratchpadResult, limits_notice, truncate_middle};
 use crate::session::{CancelHandle, NativeTool, Redactor};
 
-/// Name of the built-in skill that teaches the `rhai_pad` tool.
-const BUILTIN_NAME: &str = "rhai-pad";
+/// Name of the built-in skill that teaches the `rhai_pad` tool: the one reserved skill name, refused by toolsets and by
+/// assembly (`agent-sessions/toolsets#FR-18`, `sebt3/lymaille#24`). It is the name [`builtin_rhai_pad_skill`] gives, from this
+/// single constant, so that the two cannot diverge.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt rewrites pub(in crate) into pub(crate), which this lint refuses: both are the crate visibility that unreachable_pub requires"
+)]
+pub(crate) const RESERVED_SKILL_NAME: &str = "rhai-pad";
 
 /// Description of the built-in skill, as the model sees it in the list of skills.
 const BUILTIN_DESCRIPTION: &str = "Run a Rhai script in this session's scratchpad, and discover its functions, modules, toolsets, skills and limits.";
@@ -526,7 +532,11 @@ pub fn builtin_rhai_pad_skill(limits: &ScratchpadLimits) -> ToolsetsResult<Skill
          Result: {SECOND_RESULT}\n\n{}",
         limits_notice(limits)
     );
-    let skill = Skill::new(BUILTIN_NAME.to_owned(), BUILTIN_DESCRIPTION.to_owned(), body)?;
+    let skill = Skill::new(
+        RESERVED_SKILL_NAME.to_owned(),
+        BUILTIN_DESCRIPTION.to_owned(),
+        body,
+    )?;
     skill.check_size(u64::try_from(limits.render_cap_chars()).unwrap_or(u64::MAX))?;
     Ok(skill)
 }
@@ -539,8 +549,8 @@ mod tests {
     use vynil_core::Semver;
 
     use super::{
-        FIRST_EXAMPLE, FIRST_RESULT, SECOND_EXAMPLE, SECOND_RESULT, SkillTool, builtin_rhai_pad_skill,
-        session_context_registration, skill_definition,
+        FIRST_EXAMPLE, FIRST_RESULT, RESERVED_SKILL_NAME, SECOND_EXAMPLE, SECOND_RESULT, SkillTool,
+        builtin_rhai_pad_skill, session_context_registration, skill_definition,
     };
     use crate::clock::{ManualClock, Timestamp};
     use crate::scratchpad::{
@@ -697,6 +707,21 @@ mod tests {
         assert!(
             built_in.contains("Sandbox rules"),
             "the built-in body cites the limits: {built_in}"
+        );
+    }
+
+    // native.sdd #7 (agent-sessions/toolsets#FR-18, sebt3/lymaille#24, no Scenario of its own: the single-name `Must`): the
+    // reserved name is one constant, the name of the built-in skill, so that the two cannot diverge.
+    #[test]
+    fn reserved_skill_name_is_the_builtin_skill_name() {
+        assert_eq!(
+            RESERVED_SKILL_NAME, "rhai-pad",
+            "the reserved name is the value of the rule"
+        );
+        assert_eq!(
+            builtin().name(),
+            RESERVED_SKILL_NAME,
+            "the built-in skill carries the reserved name: one source for both"
         );
     }
 

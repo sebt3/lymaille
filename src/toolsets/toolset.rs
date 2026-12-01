@@ -11,6 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use vynil_core::Semver;
 
+use super::native::RESERVED_SKILL_NAME;
 use super::toolset_context::{SharedDetector, value_looks_like_secret};
 use super::version::semver_text;
 use super::{Skill, ToolsetsError, ToolsetsResult, TypeRequirement};
@@ -189,8 +190,16 @@ impl Toolset {
     ///
     /// # Errors
     ///
-    /// Returns [`ToolsetsError::InvalidToolset`] when a skill of the same name is already declared.
+    /// Returns [`ToolsetsError::InvalidToolset`] when the skill carries the reserved name, or when a skill of the same name
+    /// is already declared.
     pub fn with_skill(mut self, skill: Skill) -> ToolsetsResult<Self> {
+        if skill.name() == RESERVED_SKILL_NAME {
+            return Err(ToolsetsError::InvalidToolset {
+                name: self.name,
+                reason: "a skill name is reserved",
+                detail: String::new(),
+            });
+        }
         if self.skills.contains_key(skill.name()) {
             return Err(ToolsetsError::InvalidToolset {
                 name: self.name,
@@ -208,12 +217,15 @@ impl Toolset {
     /// # Errors
     ///
     /// Returns [`ToolsetsError::InvalidToolset`] under the same rules as [`Toolset::with_skill`], except the duplicate one;
-    /// the skill itself was validated when it was built.
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "the signature is the contract of the spec: the checks of with_skill may grow and must stay fallible"
-    )]
+    /// the reserved name is refused here too.
     pub fn replace_skill(mut self, skill: Skill) -> ToolsetsResult<Self> {
+        if skill.name() == RESERVED_SKILL_NAME {
+            return Err(ToolsetsError::InvalidToolset {
+                name: self.name,
+                reason: "a skill name is reserved",
+                detail: String::new(),
+            });
+        }
         let _previous = self.skills.insert(skill.name().to_owned(), skill);
         Ok(self)
     }
@@ -430,8 +442,11 @@ impl<'de> Deserialize<'de> for Toolset {
         let fail = |error: ToolsetsError| <D::Error as serde::de::Error>::custom(error);
         let mut built =
             Self::new(record.name, record.description, record.version, record.source).map_err(fail)?;
+        // Skills are inserted structurally, not through `with_skill`: (de)serialization stays structural, and the
+        // reserved name is guarded at assembly (assemble.rs), where a toolset written before the rule can arrive
+        // (toolset.sdd, `agent-sessions/toolsets#FR-18`).
         for (_, skill) in record.skills {
-            built = built.with_skill(skill).map_err(fail)?;
+            let _previous = built.skills.insert(skill.name().to_owned(), skill);
         }
         for (_, requirement) in record.requirements {
             built = built.with_type_requirement(requirement).map_err(fail)?;
@@ -714,6 +729,32 @@ mod tests {
             matches!(duplicate, Err(ToolsetsError::InvalidToolset { .. })),
             "an ordinary addition of the same name is still refused"
         );
+    }
+
+    // Scenario: un skill au nom réservé est refusé
+    #[test]
+    fn reserved_skill_name_is_refused() {
+        for refused in [
+            toolset("grafana").with_skill(skill("rhai-pad")),
+            toolset("grafana").replace_skill(skill("rhai-pad")),
+        ] {
+            match refused {
+                Err(ToolsetsError::InvalidToolset { reason, .. }) => {
+                    assert_eq!(
+                        reason, "a skill name is reserved",
+                        "the refusal names the reserved-name rule"
+                    );
+                    assert!(
+                        refused
+                            .unwrap_err()
+                            .to_string()
+                            .contains("a skill name is reserved"),
+                        "the message names the rule"
+                    );
+                }
+                other => panic!("a skill named `rhai-pad` must fail with InvalidToolset, got {other:?}"),
+            }
+        }
     }
 
     #[test]
