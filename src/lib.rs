@@ -13,6 +13,7 @@ mod agents;
 mod clock;
 mod context;
 mod delegation;
+mod host;
 mod modules;
 mod runtime;
 mod scratchpad;
@@ -51,6 +52,7 @@ pub use delegation::{
     Watcher, WatcherAction, WatcherSet, announced_capacity, delegate_module, result_module, run_batch,
     workspace_notification,
 };
+pub use host::SessionHost;
 pub use modules::{
     InMemoryMemoryStore, McpAuth, McpConnector, McpEnv, McpError, McpHeaders, McpLister, McpNotification,
     McpRetryPolicy, McpTool, Memory, MemoryAccess, MemoryLevel, MemoryScope, MemoryScopes, MemoryStore,

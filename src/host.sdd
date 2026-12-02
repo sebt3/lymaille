@@ -45,29 +45,53 @@ Exposes:
   @SessionHost::new
   @SessionHost::runner
   @SessionHost::restore_runner
+  @SessionHost::with_budget
+  @SessionHost::with_overrun
+  @SessionHost::with_max_steps
+  @SessionHost::with_turn_lock
+  @SessionHost::with_compaction
+  @SessionHost::with_skill_index
+  @SessionHost::with_context_lookup
+  @SessionHost::with_delegate
+  @SessionHost::with_result
+  @SessionHost::with_toolset_builder
+  @SessionHost::with_config_stores
+  @SessionHost::with_memory_store
 
 Accepts:
-  @SessionHost::new : une @AgentDefinition, un @ResolvedContext et le @SessionMeta de la session, les @Capabilities (modules des features compilées, modules MCP résolus par l'hôte, modules de l'hôte), les @MemoryScopes des niveaux que l'hôte donne, un fournisseur d'inférence (@InferenceProvider), le @ResolvedProfile du modèle, une @Clock partagée, un @EventSink et le @Redactor de la session ; constructeurs chaînés : le @SessionStore, les éléments d'une @TurnConfig (budget, plafond d'itérations, délai d'overrun, porte de tour de l'hôte), une @CompactionStrategy explicite, et sous la feature `embedder` le @SemanticIndex des skills.
+  @SessionHost::new : une @AgentDefinition, un @ToolsetContext et le @SessionMeta de la session, la liste des @Toolset résolus de
+    la session (ceux que @assemble montera), les @Capabilities (modules des features compilées, modules MCP résolus par l'hôte,
+    modules de l'hôte), le @SessionStore (entrée obligatoire comme le reste de l'équipement, pas de défaut implicite), un
+    fournisseur d'inférence (@InferenceProvider), le @ResolvedProfile du modèle, une @Clock partagée, un @EventSink et le
+    @Redactor de la session ; le @ResolvedContext rendu aux modules dérive du @ToolsetContext par @resolve, l'hôte ne le fournit
+    pas deux fois. Constructeurs chaînés : les éléments d'une @TurnConfig (budget, plafond d'itérations, délai d'overrun, porte
+    de tour de l'hôte), une @CompactionStrategy explicite, sous la feature `embedder` le @SemanticIndex des skills, une porte de
+    recherche des @ContextType (le lookup de @check_context ; sans elle @Incompatible ne couvre que les gaps de rôles), le
+    @SubagentLauncher et la @RunRegistry de l'hôte (le launcher vit dans le registre ; `delegate`), un @ResultCollector (`result`, dyn-sûr), les stores d'équipement
+    de la nature Config (`toolset_builder`, `contexts`, `sessions`, `inspect` — les mêmes que @builder_registration et
+    @config_registration, constructeurs génériques comme elle), et par niveau un @MemoryStore (constructeur générique en
+    `M: MemoryStore`, le trait n'est pas dyn-sûr) — un module de la table dont l'équipement n'est pas fourni n'est pas monté.
   @SessionHost::runner : un @SessionState neuf que l'hôte a construit par @SessionState::new ; rend un @TurnRunner tout monté, prêt pour @TurnRunner::run_turn.
-  @SessionHost::restore_runner : un @RestoredSession rendu par @restore_session ; rend le même @TurnRunner, reçu avec l'état restauré et le @SegmentContext courant — c'est ce runner qui ouvre le segment `Restore` quand le contexte a changé (../runtime/turn.sdd, `agent-sessions/session#FR-11`).
+  @SessionHost::restore_runner : un @RestoredSession rendu par @restore_session ; rend le même @TurnRunner, reçu avec l'état restauré et le @SegmentContext courant — c'est ce runner qui ouvre le segment `Restore` quand le contexte a changé (../runtime/turn.sdd, `agent-sessions/session#FR-11`). Le @Scratchpad du @RestoredSession n'est pas réutilisable tel quel (sa moteur est celui de l'hôte, sans les registrations de la façade) : la façade recharge l'état du pad sur son propre moteur.
 
 Returns:
-  @SessionHost::runner et @SessionHost::restore_runner : un @TurnRunner monté, ou @ToolsetsError::Incompatible quand le contexte ne satisfait pas les exigences des toolsets de l'agent (règle de l'agent principal de `agent-sessions/toolsets#FR-4`, ../toolsets/compat.sdd) ; rien n'est alors monté ni enregistré.
+  @SessionHost::runner et @SessionHost::restore_runner : un @TurnRunner monté, ou @ToolsetsError::Incompatible quand le contexte ne satisfait pas les exigences des toolsets de l'agent — gaps de rôles, et gaps de @ContextType quand la porte de recherche est fournie (règle de l'agent principal de `agent-sessions/toolsets#FR-4`, ../toolsets/compat.sdd) ; rien n'est alors monté ni enregistré. Les autres échecs de montage (moteur en échec, toolset @todo persisté invalide, skill au-delà de sa taille) remontent dans les variantes @ToolsetsError de la brique qui échoue, pas en @Incompatible.
 
 Must:
   Le montage est complet par construction (`agent-sessions/session#FR-20`, `AC-18`) : la requête annonce @rhai_pad_definition (../runtime/definition.sdd) et @skill_definition ; @SkillTool est enregistré par @TurnRunner::with_native_tool ; @session_context_registration est enregistré dans le moteur ; le prompt du @SegmentContext est le texte rendu par @render_prompt (../toolsets/template.sdd), jamais le gabarit brut ; le profil du segment est le @ResolvedProfile fourni.
-  Les modules présentés au moteur sont exactement ceux que @native_modules (../modules/native.sdd) donne à la nature de la session, aux côtés de la @Presentation des toolsets que @assemble produit pour ceux que @select_toolsets a retenus ; la façade n'en ajoute ni n'en retire aucun (`agent-sessions/modules#FR-4`).
+  Les modules présentés au moteur sont exactement ceux que @native_modules (../modules/native.sdd) donne à la nature de la session, aux côtés de la @Presentation des toolsets que @assemble produit pour ceux que @select_toolsets a retenus ; la façade n'en ajoute ni n'en retire aucun (`agent-sessions/modules#FR-4`). Seule exception : un module de la table dont l'équipement côté hôte n'est pas fourni (liste dans `Accepts` : launcher et registre pour `delegate`, collecteur pour `result`, stores pour `toolset_builder`, `contexts`, `sessions`, `inspect`, store pour un niveau de mémoire) n'est pas monté — jamais en silence, le montage le dit ; le @MemoryScopes des niveaux transmis à ../modules/memory_module.sdd est bâti sur les stores fournis.
   Sans @CompactionStrategy fournie, la compaction est la stratégie par défaut avec @ProviderSummarizer branché sur le fournisseur et le profil déjà donnés ; une stratégie fournie est utilisée telle quelle. Un hôte qui ne branche rien n'échoue plus sur les sessions longues sans l'avoir demandé (`sebt3/lymaille#28`).
   Chaque élément que le corps de @builtin_rhai_pad_skill cite répond dans une session montée par la façade ; une façade qui ne peut pas monter un élément le dit en échec de montage plutôt que de laisser le skill intégré le citer pour rien (`agent-sessions/session#FR-20`).
   Aucune E/S propre, aucune horloge en direct : tout passe par les traits et objets fournis (`agent-sessions#CON-1`, `agent-sessions#NFR-1`).
+  Un chaîné dont la nature montée ne consomme pas l'équipement est un no-op assumé (décision du développeur principal le 2026-12-02) : `with_delegate` sur `Config` ou `Sub`, `with_result` sur `Work`, un store mémoire dont le niveau n'est pas dans la table de la nature n'avertissent ni ne refusent ; seul le sens utile — équipement requis par la table mais non fourni — est encadré par le Must ci-dessus.
   La façade ne fait qu'appeler les API publiques des specs qu'elle assemble : aucune brique n'est gelée ni remplacée, un hôte qui compose à la main garde chaque pièce (../toolsets/toolsets.sdd, ./runtime/runtime.sdd).
 
 Must not:
   Lancer un tour ou une session elle-même : elle rend un @TurnRunner et l'hôte lance.
-  Enregistrer `delegation` ni brancher des sous-agents : la table de @native_modules d'un sous-agent ne contient jamais `delegate` et le montage des délégations reste l'affaire du @SubagentLauncher de l'hôte (./delegation/run.sdd).
+  Mettre en œuvre la délégation : la façade branche le @SubagentLauncher et la @RunRegistry que l'hôte fournit, elle n'en implémente aucun et n'en lance aucun (./delegation/run.sdd) ; la table de @native_modules d'un sous-agent ne contient jamais `delegate`.
 
 Scenario: une session montée par la façade est complète pour chaque nature
-  Given un agent défini avec des toolsets, un contexte résolu et des @Capabilities, pour chaque nature `Work`, `Config` et `Sub`
+  Given un agent défini avec des toolsets, un contexte résolu et des @Capabilities, pour chaque nature `Work`, `Config` et `Sub` montée avec l'équipement que sa table exige
   When un runner est monté par @SessionHost::runner et qu'un tour s'exécute avec un fournisseur scripté
   Then la requête annonce `rhai_pad` et `skill`, le prompt envoyé est rendu (il nomme les skills, sans accolades de gabarit), et les modules présentés sont exactement ceux de la table de la nature (`agent-sessions/session#AC-18`)
 
@@ -92,5 +116,7 @@ Scenario: la restauration par la façade apporte le contexte courant
   Then la requête porte le prompt courant et un segment `Restore` s'ajoute (../runtime/turn.sdd, `agent-sessions/session#AC-16`)
 
 Tasks:
-  [ ] #1 Lot 0.5.0 (`agent-sessions/session#FR-20`, `AC-18`, `sebt3/lymaille#28`) : relecture du contrat par le développeur principal (nouvelle surface publique, module `host`), puis déclaration de ./host.rs dans ./lib.rs (./lib.sdd #3), tests des Scenarios ci-dessus vus échouer, implémentation. L'issue n'est pas attendue pour la 0.5.0 de miryad-core : cette tâche ne bloque pas les autres tranches du lot.
+  [x] #1 Lot 0.5.0 (`agent-sessions/session#FR-20`, `AC-18`, `sebt3/lymaille#28`) : relecture du contrat par le développeur principal (nouvelle surface publique, module `host`), puis déclaration de ./host.rs dans ./lib.rs (./lib.sdd #3), tests des Scenarios ci-dessus vus échouer, implémentation. L'issue n'est pas attendue pour la 0.5.0 de miryad-core : cette tâche ne bloque pas les autres tranches du lot.
+      Le contrat a été amendé le 2026-12-02 sur décision du développeur principal, après STOP de l'exécutant (les entrées initiales ne permettaient de monter ni les toolsets ni la mémoire, et le `Must not` de la délégation contredisait AC-18 pour Work) : @SessionHost::new prend la liste des @Toolset et le @ToolsetContext (le résolu en dérive), le @SessionStore est une entrée obligatoire ; la chaîne d'équipement couvre tout ce que la table des trois natures exige (launcher et registre, collecteur, stores Config, stores de mémoire par niveau en générique — @MemoryStore n'est pas dyn-sûr) et un module dont l'équipement manque n'est monté ni en silence ; la porte @ContextType étend @Incompatible au-delà des rôles.
+      Validé le 2026-12-02 (validator, PASS après comblement de cinq écarts de couverture ; scripts/check complet vert, ~96 % de couverture) : les cinq Scenarios assertés, functions() et ses trois formes exercées, test d'absence d'équipement discriminant par mutation, no-op hors table consigné au Must, Exposes aligné sur la surface réelle. Reliquat accepté par le validator : Config et Sub n'assertent que leur table de modules, pas l'annonce des outils ni le rendu du prompt — chemin unique sans branche par nature dans `mount`, dont la discriminance est prouvée par mutation sur Work.
   [ ] #2 À la livraison, vérifier que le test « la façade n'oublie rien » est discriminant : retirer une brique du montage (skill non enregistré, prompt gabarit, un module natif absent) doit rendre rouge le Scenario correspondant ; mutations à la main par le validator, fichier restauré.

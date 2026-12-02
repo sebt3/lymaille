@@ -15,7 +15,10 @@ const MASK: &str = "*redacted secret*";
 const MIN_SECRET_CHARS: usize = 6;
 
 /// Set of secrets to mask. Only the secrets declared with [`Redactor::add_secret`] are masked: nothing is guessed.
-#[derive(Default)]
+///
+/// It is `Clone` to share one masker between the consumers of a mount; what is forbidden is cloning into the
+/// persisted state, never [`Clone`] itself (`../session/redact.sdd`, `agent-sessions#CON-3`).
+#[derive(Default, Clone)]
 #[non_exhaustive]
 pub struct Redactor {
     /// Declared secrets, kept longest first so that a longer secret is masked before a shorter one it contains.
@@ -145,6 +148,57 @@ mod tests {
             redactor.redact("xabcdefghx"),
             "x*redacted secret*x",
             "the longer secret must be masked whole, leaving no remainder of it"
+        );
+    }
+
+    #[test]
+    fn a_clone_masks_like_the_original() {
+        let mut redactor = Redactor::new();
+        redactor
+            .add_secret("tok-123")
+            .expect("a seven-character secret is accepted");
+        let clone = redactor.clone();
+        assert_eq!(
+            clone.redact("Bearer tok-123 and tok-123"),
+            "Bearer *redacted secret* and *redacted secret*",
+            "a clone must mask exactly like the original it was taken from"
+        );
+    }
+
+    #[test]
+    fn secrets_added_after_a_clone_do_not_propagate() {
+        let mut redactor = Redactor::new();
+        redactor
+            .add_secret("first-one")
+            .expect("a nine-character secret is accepted");
+        let earlier = redactor.clone();
+        redactor
+            .add_secret("second-one")
+            .expect("a ten-character secret is accepted");
+        assert_eq!(
+            earlier.redact("second-one"),
+            "second-one",
+            "a secret added to the original after a clone was taken must not reach that clone"
+        );
+        let later = redactor.clone();
+        assert_eq!(
+            later.redact("first-one and second-one"),
+            "*redacted secret* and *redacted secret*",
+            "a clone taken after a later addition must mask both secrets"
+        );
+        let mut from_clone = redactor.clone();
+        from_clone
+            .add_secret("third-one")
+            .expect("a nine-character secret is accepted");
+        assert_eq!(
+            redactor.redact("third-one"),
+            "third-one",
+            "a secret added to a clone must not reach the original"
+        );
+        assert_eq!(
+            earlier.redact("third-one"),
+            "third-one",
+            "a secret added to a later clone must not reach an earlier clone"
         );
     }
 
