@@ -479,12 +479,21 @@ fn context_chars(context: &SegmentContext) -> u64 {
         })
 }
 
-/// The messages of the current segment: those after the last boundary.
+/// The messages of the current segment: those after the last `Compaction` boundary. A restore boundary is a mark in
+/// the history, it does not cut it (`agent-sessions/session#FR-12`).
 fn segment_messages(history: &History) -> &[Message] {
     let messages = history.messages();
     let start = messages
         .iter()
-        .rposition(|message| matches!(message, Message::Boundary { .. }))
+        .rposition(|message| {
+            matches!(
+                message,
+                Message::Boundary {
+                    kind: BoundaryKind::Compaction,
+                    ..
+                }
+            )
+        })
         .map_or(0, |boundary| boundary.saturating_add(1));
     messages.get(start..).unwrap_or_default()
 }
@@ -585,7 +594,10 @@ impl<P, C, S> std::fmt::Debug for TurnRunner<P, C, S> {
 }
 
 impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P, C, S> {
-    /// Builds the runner of a session. A state without segment gets its `Start` segment, with `context`.
+    /// Builds the runner of a session. A state without segment gets its `Start` segment, with `context`. On a restored
+    /// state, a `context` that differs from the last persisted segment (equality of [`SegmentContext`]) opens a `Restore`
+    /// segment, marked in the history, before the first request; an identical context adds nothing
+    /// (`agent-sessions/session#FR-11`, `sebt3/lymaille#23`).
     #[must_use]
     #[expect(
         clippy::too_many_arguments,
@@ -607,6 +619,17 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
                 context.clone(),
                 config.clock.now(),
             ));
+        } else if state
+            .segments()
+            .last()
+            .is_some_and(|last| last.context() != &context)
+        {
+            // The context of a restored session was re-rendered and differs from what the model last received: the
+            // request must carry it, so a Restore segment opens here. Its boundary is a mark in the history, never a
+            // cut (`agent-sessions/session#FR-11`, `FR-12`).
+            let now = config.clock.now();
+            state.push_message(Message::boundary(BoundaryKind::Restore), now);
+            state.push_segment(Segment::new(BoundaryKind::Restore, context.clone(), now));
         }
         let mut tokens = Tokens::new(profile.tokenization_hint());
         let chars = context_chars(&context).saturating_add(messages_chars(segment_messages(state.history())));
@@ -1466,6 +1489,8 @@ mod tests {
         summarizer_fails: bool,
         summarizer_calls: Arc<AtomicUsize>,
         turn_lock: Option<Arc<dyn TurnLock>>,
+        /// The segment context given to `TurnRunner::new`: the one a restored session is relaunched with.
+        context: SegmentContext,
     }
 
     impl Options {
@@ -1483,6 +1508,7 @@ mod tests {
                 summarizer_fails: false,
                 summarizer_calls: Arc::new(AtomicUsize::new(0)),
                 turn_lock: None,
+                context: segment_context(),
             }
         }
     }
@@ -1550,7 +1576,7 @@ mod tests {
             provider,
             strategy,
             profile,
-            segment_context(),
+            options.context,
             Scratchpad::new(options.engine),
             Arc::clone(&store),
             state,
@@ -4423,5 +4449,345 @@ mod tests {
                 "no timestamp may enter a request in any form"
             );
         }
+    }
+
+    // --- restauration --------------------------------------------------------------------------------------------
+
+    /// A persisted state: one `Start` segment with `context`, plus one exchange in the history.
+    fn restored_state(session: &str, context: &SegmentContext) -> SessionState {
+        let mut state = new_state(session);
+        state.push_segment(Segment::new(
+            BoundaryKind::Start,
+            context.clone(),
+            Timestamp::from_millis(1),
+        ));
+        state.push_message(Message::user("earlier question"), Timestamp::from_millis(2));
+        state.push_message(
+            Message::assistant("earlier answer", None, Vec::new()),
+            Timestamp::from_millis(3),
+        );
+        state
+    }
+
+    /// A context that differs from `segment_context` by its prompt and its tool definitions.
+    fn newer_context() -> SegmentContext {
+        SegmentContext::new(
+            "new prompt",
+            vec![
+                json!({"name": "rhai_pad", "parameters": {"type": "object"}}),
+                json!({"name": "skill", "parameters": {"type": "object"}}),
+            ],
+            ModelSnapshot::new("model", ReplayMode::None),
+        )
+    }
+
+    // Scenario: une restauration avec un contexte différent rafraîchit la requête
+    #[tokio::test]
+    async fn a_restore_with_a_different_context_refreshes_the_request() {
+        let store = Arc::new(InMemoryStore::new());
+        let persisted = segment_context();
+        let state = restored_state("t-restore-diff", &persisted);
+        store.save(&state).await.expect("the state saves");
+        let reloaded = store
+            .load(state.id())
+            .await
+            .expect("load")
+            .expect("the saved state reloads");
+        let provider = Arc::new(ScriptedProvider::new(vec![say("ok")]));
+        let options = Options {
+            state: Some(reloaded),
+            context: newer_context(),
+            ..Options::named("t-restore-diff")
+        };
+        let (mut runner, _parts) = assemble(Arc::clone(&provider), options);
+        let output = run(&mut runner, "fresh question").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+
+        let requests = provider.requests();
+        let request = requests.first().expect("the turn made one request");
+        assert_eq!(
+            request.system_prompt(),
+            "new prompt",
+            "the request carries the prompt of the restore segment, never the persisted one"
+        );
+        assert_eq!(
+            request.tools(),
+            newer_context().tool_definitions(),
+            "the request carries the new tool definitions"
+        );
+
+        let kinds: Vec<BoundaryKind> = runner.state().segments().iter().map(Segment::boundary).collect();
+        assert_eq!(
+            kinds,
+            [BoundaryKind::Start, BoundaryKind::Restore],
+            "a Restore segment is added to the state, after the intact start segment"
+        );
+        assert_eq!(
+            runner.state().segments().first().map(Segment::context),
+            Some(&persisted),
+            "the first segment is intact after the restore"
+        );
+        assert!(
+            runner.state().history().messages().iter().any(|message| matches!(
+                message,
+                Message::Boundary {
+                    kind: BoundaryKind::Restore,
+                    ..
+                }
+            )),
+            "the restore boundary is marked in the history"
+        );
+        assert_eq!(
+            request.messages(),
+            [
+                Message::user("earlier question"),
+                Message::assistant("earlier answer", None, Vec::new()),
+                Message::boundary(BoundaryKind::Restore),
+                Message::user("fresh question"),
+            ]
+            .as_slice(),
+            "the whole history since the last compaction is sent: the restore mark does not cut it"
+        );
+    }
+
+    // Scenario: une restauration avec le même contexte n'ajoute rien
+    #[tokio::test]
+    async fn a_restore_with_the_same_context_adds_nothing() {
+        let persisted = segment_context();
+        let state = restored_state("t-restore-same", &persisted);
+        let provider = Arc::new(ScriptedProvider::new(vec![say("ok")]));
+        let options = Options {
+            state: Some(state),
+            ..Options::named("t-restore-same")
+        };
+        let (mut runner, _parts) = assemble(Arc::clone(&provider), options);
+        let output = run(&mut runner, "next question").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+
+        let kinds: Vec<BoundaryKind> = runner.state().segments().iter().map(Segment::boundary).collect();
+        assert_eq!(kinds, [BoundaryKind::Start], "the same context adds no segment");
+        assert!(
+            !runner
+                .state()
+                .history()
+                .messages()
+                .iter()
+                .any(|message| matches!(message, Message::Boundary { .. })),
+            "the same context adds no boundary to the history"
+        );
+        let requests = provider.requests();
+        let request = requests.first().expect("the turn made one request");
+        assert_eq!(
+            request.messages(),
+            [
+                Message::user("earlier question"),
+                Message::assistant("earlier answer", None, Vec::new()),
+                Message::user("next question"),
+            ]
+            .as_slice(),
+            "the request is the one from before the restore"
+        );
+    }
+
+    // Scenario: une restauration après compaction part toujours de la compaction
+    #[tokio::test]
+    async fn a_restore_after_a_compaction_still_starts_from_the_compaction() {
+        let persisted = segment_context();
+        let mut state = restored_state("t-restore-compacted", &persisted);
+        state.push_message(
+            Message::boundary(BoundaryKind::Compaction),
+            Timestamp::from_millis(4),
+        );
+        state.push_message(
+            Message::user("the summary of the earlier exchange"),
+            Timestamp::from_millis(5),
+        );
+        state.push_message(Message::user("later question"), Timestamp::from_millis(6));
+        state.push_message(
+            Message::assistant("later answer", None, Vec::new()),
+            Timestamp::from_millis(7),
+        );
+        state.push_segment(Segment::new(
+            BoundaryKind::Compaction,
+            persisted.clone(),
+            Timestamp::from_millis(4),
+        ));
+        let provider = Arc::new(ScriptedProvider::new(vec![say("ok")]));
+        let options = Options {
+            state: Some(state),
+            context: newer_context(),
+            ..Options::named("t-restore-compacted")
+        };
+        let (mut runner, _parts) = assemble(Arc::clone(&provider), options);
+        let output = run(&mut runner, "fresh question").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+
+        let kinds: Vec<BoundaryKind> = runner.state().segments().iter().map(Segment::boundary).collect();
+        assert_eq!(
+            kinds,
+            [
+                BoundaryKind::Start,
+                BoundaryKind::Compaction,
+                BoundaryKind::Restore
+            ],
+            "the Restore segment is added after the compaction one"
+        );
+        let requests = provider.requests();
+        let request = requests.first().expect("the turn made one request");
+        assert_eq!(
+            request.system_prompt(),
+            "new prompt",
+            "the request carries the prompt of the restore segment"
+        );
+        assert_eq!(
+            request.messages(),
+            [
+                Message::user("the summary of the earlier exchange"),
+                Message::user("later question"),
+                Message::assistant("later answer", None, Vec::new()),
+                Message::boundary(BoundaryKind::Restore),
+                Message::user("fresh question"),
+            ]
+            .as_slice(),
+            "the sent history still starts at the compaction boundary: only a compaction cuts it"
+        );
+    }
+
+    // Test complémentaire de turn.sdd #13 (`sebt3/lymaille#23`) : la comparaison du contexte fourni porte sur le
+    // DERNIER segment persisté, non sur le premier. Face « même contexte n'ajoute rien » quand le dernier segment
+    // porte ce contexte alors que le premier en porte un autre (le mutant first() ouvre un Restore à tort).
+    #[tokio::test]
+    async fn a_restore_matching_the_last_segment_opens_nothing() {
+        let start_context = segment_context();
+        let compacted_context = newer_context();
+        let mut state = restored_state("t-restore-last", &start_context);
+        state.push_message(
+            Message::boundary(BoundaryKind::Compaction),
+            Timestamp::from_millis(4),
+        );
+        state.push_message(
+            Message::user("the summary of the earlier exchange"),
+            Timestamp::from_millis(5),
+        );
+        state.push_segment(Segment::new(
+            BoundaryKind::Compaction,
+            compacted_context.clone(),
+            Timestamp::from_millis(4),
+        ));
+        let provider = Arc::new(ScriptedProvider::new(vec![say("ok")]));
+        let options = Options {
+            state: Some(state),
+            context: compacted_context.clone(),
+            ..Options::named("t-restore-last")
+        };
+        let (mut runner, _parts) = assemble(Arc::clone(&provider), options);
+        let output = run(&mut runner, "next question").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+
+        let kinds: Vec<BoundaryKind> = runner.state().segments().iter().map(Segment::boundary).collect();
+        assert_eq!(
+            kinds,
+            [BoundaryKind::Start, BoundaryKind::Compaction],
+            "the context of the last segment adds no Restore, whatever the first segment holds"
+        );
+        assert!(
+            !runner.state().history().messages().iter().any(|message| matches!(
+                message,
+                Message::Boundary {
+                    kind: BoundaryKind::Restore,
+                    ..
+                }
+            )),
+            "no restore mark enters the history when the last segment already carries the context"
+        );
+        let requests = provider.requests();
+        let request = requests.first().expect("the turn made one request");
+        assert_eq!(
+            request.system_prompt(),
+            "new prompt",
+            "the request is the one of the compaction segment, unchanged by the restore"
+        );
+        assert_eq!(
+            request.messages(),
+            [
+                Message::user("the summary of the earlier exchange"),
+                Message::user("next question"),
+            ]
+            .as_slice(),
+            "the request is the one from before the restore"
+        );
+    }
+
+    // Test complémentaire de turn.sdd #13 (`sebt3/lymaille#23`) : relancer un runner avec le même contexte sur un
+    // état dont le dernier segment est déjà un Restore n'ouvre pas un second Restore (le mutant first() compare au
+    // segment Start et rouvrirait une frontière à chaque runner).
+    #[tokio::test]
+    async fn a_restore_on_a_state_ending_with_a_restore_opens_no_second_one() {
+        let store = Arc::new(InMemoryStore::new());
+        let persisted = segment_context();
+        let state = restored_state("t-restore-twice", &persisted);
+        store.save(&state).await.expect("the state saves");
+        let reloaded = store
+            .load(state.id())
+            .await
+            .expect("load")
+            .expect("the saved state reloads");
+        let provider = Arc::new(ScriptedProvider::new(vec![say("first turn")]));
+        let options = Options {
+            state: Some(reloaded),
+            context: newer_context(),
+            ..Options::named("t-restore-twice")
+        };
+        let (mut runner, _parts) = assemble(Arc::clone(&provider), options);
+        let output = run(&mut runner, "fresh question").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the restore turn is valid");
+        let kinds: Vec<BoundaryKind> = runner.state().segments().iter().map(Segment::boundary).collect();
+        assert_eq!(
+            kinds,
+            [BoundaryKind::Start, BoundaryKind::Restore],
+            "the differing context opened one Restore"
+        );
+
+        let second = Arc::new(ScriptedProvider::new(vec![say("second turn")]));
+        let second_options = Options {
+            state: Some(runner.state().clone()),
+            context: newer_context(),
+            ..Options::named("t-restore-twice")
+        };
+        let (mut second_runner, _second_parts) = assemble(Arc::clone(&second), second_options);
+        let second_output = run(&mut second_runner, "another question").await;
+        assert_eq!(
+            second_output.outcome(),
+            Outcome::Valid,
+            "the second turn is valid"
+        );
+
+        let second_kinds: Vec<BoundaryKind> = second_runner
+            .state()
+            .segments()
+            .iter()
+            .map(Segment::boundary)
+            .collect();
+        assert_eq!(
+            second_kinds,
+            [BoundaryKind::Start, BoundaryKind::Restore],
+            "the same context on a state that already ends with a Restore adds no second one"
+        );
+        let marks = second_runner
+            .state()
+            .history()
+            .messages()
+            .iter()
+            .filter(|message| {
+                matches!(
+                    message,
+                    Message::Boundary {
+                        kind: BoundaryKind::Restore,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(marks, 1, "the history keeps the single restore mark");
     }
 }

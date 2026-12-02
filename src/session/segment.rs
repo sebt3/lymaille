@@ -225,6 +225,40 @@ mod tests {
         );
     }
 
+    // Tâche segment.sdd #6 (`sebt3/lymaille#23`, Must « @SegmentContext se compare par valeur ») : l'égalité porte sur
+    // le prompt rendu, les définitions dans leur ordre et l'instantané de modèle ; la boucle de tour s'en sert pour
+    // décider si une restauration apporte un contexte nouveau.
+    #[test]
+    fn a_context_equals_another_by_prompt_definitions_order_and_profile() {
+        let base = SegmentContext::new("You are a work agent.", definitions(), profile());
+        let equal = SegmentContext::new("You are a work agent.", definitions(), profile());
+        assert_eq!(base, equal, "two contexts built the same way must be equal");
+
+        let other_prompt = SegmentContext::new("You are another agent.", definitions(), profile());
+        assert_ne!(
+            base, other_prompt,
+            "a different rendered prompt must make the contexts differ"
+        );
+
+        let mut reordered = definitions();
+        reordered.reverse();
+        let other_order = SegmentContext::new("You are a work agent.", reordered, profile());
+        assert_ne!(
+            base, other_order,
+            "the same tool definitions in a different order must make the contexts differ"
+        );
+
+        let other_profile = SegmentContext::new(
+            "You are a work agent.",
+            definitions(),
+            ModelSnapshot::new("model-y", ReplayMode::IntraTurn),
+        );
+        assert_ne!(
+            base, other_profile,
+            "a different model snapshot must make the contexts differ"
+        );
+    }
+
     #[test]
     fn a_restore_creates_a_new_segment() {
         let start_context = SegmentContext::new("prompt v1", definitions(), profile());
