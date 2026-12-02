@@ -308,8 +308,12 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
     }
 
     /// Gives the store of one Memory level: the module of that level of the table is then mounted, its
-    /// [`MemoryScopes`] built on the user and shared role references of the context. Without a level's store, the
-    /// mount is refused when that module is in the table and not withdrawn.
+    /// [`MemoryScopes`] built on the user and shared role references of the context.
+    ///
+    /// Convention of the roles: the `user` level reads the role `user` of the [`ToolsetContext`] as its scope reference,
+    /// the `shared` level the role `shared`. A level whose role is unbound, or bound to a blank reference, is unequipped:
+    /// without a store, or without its role, the mount is refused when that module is in the table and not withdrawn
+    /// ([`ToolsetsError::Unequipped`]). The `session` level needs no role: its scope is the session itself.
     #[must_use]
     pub fn with_memory_store<M: MemoryStore + 'static>(mut self, level: MemoryLevel, store: Arc<M>) -> Self {
         let sink = Arc::clone(&self.parts.sink);
@@ -337,7 +341,9 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
     /// # Errors
     ///
     /// Returns [`ToolsetsError::Unequipped`] when a module of the table has neither equipment nor a withdrawal, naming
-    /// every such module in the order of the table; this check comes first. Returns [`ToolsetsError::Incompatible`]
+    /// every such module in the order of the table; this check comes first. A Memory level counts as unequipped when its
+    /// store is missing, and also when its role in the context is unbound or bound to a blank reference: `user` for
+    /// `memory_user`, `shared` for `memory_shared` (see [`SessionHost::with_memory_store`]). Returns [`ToolsetsError::Incompatible`]
     /// when the context does not satisfy the requirements of the selected toolsets — role gaps, and context type gaps
     /// when the lookup gate was given. In both cases nothing is mounted nor registered. The other mount failures come
     /// back in the [`ToolsetsError`] variant of the failing brick. A toolset that fails its assembly is set aside and
@@ -518,18 +524,32 @@ fn unequipped<P, S>(parts: &Parts<P, S>, state: &SessionState) -> Vec<String> {
         .collect()
 }
 
-/// Whether the host gave the equipment a module of the table needs; `todo` and `session` need none.
+/// Whether the host gave the equipment a module of the table needs; `todo` and `session` need none. A `user` or `shared`
+/// Memory level also needs its role bound to a non-blank reference in the context (`agent-sessions/session#DEC-2`).
 fn equipped<P, S>(parts: &Parts<P, S>, module: &NativeModule) -> bool {
     match module {
         NativeModule::Todo | NativeModule::Session => true,
         NativeModule::MemorySession => parts.memory.contains_key(&MemoryLevel::Session),
-        NativeModule::MemoryShared => parts.memory.contains_key(&MemoryLevel::Shared),
-        NativeModule::MemoryUser(_) => parts.memory.contains_key(&MemoryLevel::User),
+        NativeModule::MemoryShared => {
+            parts.memory.contains_key(&MemoryLevel::Shared) && role_bound(&parts.context, "shared")
+        }
+        NativeModule::MemoryUser(_) => {
+            parts.memory.contains_key(&MemoryLevel::User) && role_bound(&parts.context, "user")
+        }
         NativeModule::Delegate => parts.delegate.is_some(),
         NativeModule::Result => parts.collector.is_some(),
         NativeModule::ToolsetBuilder => parts.builder.is_some(),
         NativeModule::Contexts | NativeModule::Sessions | NativeModule::Inspect => parts.config.is_some(),
     }
+}
+
+/// Whether the context binds the role to a reference that is not blank. The scope of a `user` or `shared` level is built on
+/// that reference: a blank one would merge the Memories of every user.
+fn role_bound(context: &ToolsetContext, role: &str) -> bool {
+    context
+        .role_references()
+        .iter()
+        .any(|(name, reference)| name == role && !reference.trim().is_empty())
 }
 
 /// The presented toolsets: the ones the presentation of the assembly names, each taken at its first occurrence in the
@@ -830,7 +850,7 @@ mod tests {
         SubagentLauncher, SubagentOutcome,
     };
     use crate::host::SessionHost;
-    use crate::modules::{InMemoryMemoryStore, MemoryLevel};
+    use crate::modules::{InMemoryMemoryStore, Memory, MemoryLevel, MemoryScope, MemoryStore as _};
     use crate::runtime::{RHAI_PAD_TOOL, restore_session};
     use crate::scratchpad::{Capabilities, Presentation, ScratchpadEngine, ScratchpadLimits};
     use crate::session::{
@@ -1702,6 +1722,189 @@ mod tests {
             "every missing module is named, in the order of the table"
         );
         assert!(sink.events().is_empty(), "a refused mount emits nothing");
+    }
+
+    // --- Scenario: un niveau de mémoire sans rôle lié refuse le montage --------------------------------------------
+
+    /// A context that binds the `user` and `shared` roles to the given references, each left unbound when `None`.
+    fn context_for_roles(user: Option<&str>, shared: Option<&str>) -> ToolsetContext {
+        let mut context = ToolsetContext::new("ctx".to_owned(), ContextLevel::Session)
+            .expect("a context builds")
+            .with_toolset("deploy".to_owned())
+            .expect("a toolset name is accepted")
+            .with_parameter("cluster".to_owned(), json!("prod"))
+            .expect("a plain parameter is accepted");
+        if let Some(reference) = user {
+            context = context
+                .with_role("user".to_owned(), reference.to_owned())
+                .expect("a role is accepted");
+        }
+        if let Some(reference) = shared {
+            context = context
+                .with_role("shared".to_owned(), reference.to_owned())
+                .expect("a role is accepted");
+        }
+        context
+    }
+
+    /// A context that binds the `shared` role, and the `user` role to the given reference when there is one.
+    fn context_for_user(user: Option<&str>) -> ToolsetContext {
+        context_for_roles(user, Some("company"))
+    }
+
+    /// A work host with the given context and user memory store, the session store and the delegate withdrawn.
+    fn memory_host(
+        context: ToolsetContext,
+        users: Arc<InMemoryMemoryStore>,
+        sink: Arc<RecordingSink>,
+        provider: Arc<ScriptedProvider>,
+    ) -> SessionHost<Arc<ScriptedProvider>, Strategy, SharedStore> {
+        let definition = AgentDefinition::new("main-agent".to_owned(), AgentKind::Work, TEMPLATE.to_owned());
+        let clock_dyn: Arc<dyn crate::Clock> = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
+        let sink_dyn: Arc<dyn crate::EventSink> = sink;
+        let toolsets = vec![deploy_toolset()];
+        let meta = meta_for(&definition, &toolsets);
+        SessionHost::new(
+            definition,
+            context,
+            meta,
+            toolsets,
+            Capabilities::compiled(),
+            SharedStore::default(),
+            provider,
+            profile(),
+            clock_dyn,
+            sink_dyn,
+            Arc::new(Redactor::new()),
+        )
+        .with_memory_store(MemoryLevel::Session, Arc::new(InMemoryMemoryStore::new()))
+        .with_memory_store(MemoryLevel::User, users)
+        .without_module("delegate")
+    }
+
+    /// The names of the Memories the user level of a session lists, through the mounted module.
+    const LIST_USER_MEMORY_SCRIPT: &str = "fmt_text(fmt_pluck(memory_user::list(), \"id\"))";
+
+    /// A `shared` role left unbound, or bound to a blank reference, refuses the mount when a shared store is given:
+    /// `memory_shared` is unequipped, whatever the `user` role. Bound to a reference, the mount succeeds.
+    #[test]
+    fn a_shared_level_without_its_role_refuses_the_mount() {
+        let users = Arc::new(InMemoryMemoryStore::new());
+        for shared in [None, Some("   ")] {
+            let host = memory_host(
+                context_for_roles(Some("alice"), shared),
+                Arc::clone(&users),
+                Arc::new(RecordingSink::new()),
+                Arc::new(ScriptedProvider::new(Vec::new())),
+            )
+            .with_memory_store(MemoryLevel::Shared, Arc::new(InMemoryMemoryStore::new()));
+            let Err(error) = host.runner(state_for("t-no-shared-role", AgentKind::Work, None)) else {
+                panic!("the mount must be refused: the shared role is not bound to a reference");
+            };
+            let ToolsetsError::Unequipped { modules } = &error else {
+                panic!("the refusal must be Unequipped, got {error}");
+            };
+            assert_eq!(
+                modules,
+                &["memory_shared"],
+                "memory_shared is named as unequipped"
+            );
+        }
+        let bound = memory_host(
+            context_for_roles(Some("alice"), Some("company")),
+            Arc::clone(&users),
+            Arc::new(RecordingSink::new()),
+            Arc::new(ScriptedProvider::new(Vec::new())),
+        )
+        .with_memory_store(MemoryLevel::Shared, Arc::new(InMemoryMemoryStore::new()));
+        assert!(
+            bound
+                .runner(state_for("t-shared-role", AgentKind::Work, None))
+                .is_ok(),
+            "the mount succeeds once the shared role is bound"
+        );
+    }
+
+    /// The modules a mount refused for the given context names as unequipped. The refusal emits nothing.
+    fn unequipped_by(context: ToolsetContext, users: &Arc<InMemoryMemoryStore>) -> Vec<String> {
+        let sink = Arc::new(RecordingSink::new());
+        let host = memory_host(
+            context,
+            Arc::clone(users),
+            Arc::clone(&sink),
+            Arc::new(ScriptedProvider::new(Vec::new())),
+        );
+        let Err(error) = host.runner(state_for("t-no-role", AgentKind::Work, None)) else {
+            panic!("the mount must be refused: the user role is not bound to a reference");
+        };
+        let ToolsetsError::Unequipped { modules } = &error else {
+            panic!("the refusal must be Unequipped, got {error}");
+        };
+        assert!(sink.events().is_empty(), "a refused mount emits nothing");
+        modules.clone()
+    }
+
+    /// A `user` role left unbound, or bound to a blank reference, refuses the mount: `memory_user` is unequipped. Once the
+    /// role is bound, two sessions of different users never share their user Memories.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_memory_level_without_its_role_refuses_the_mount() {
+        let users = Arc::new(InMemoryMemoryStore::new());
+        for context in [context_for_user(None), context_for_user(Some("   "))] {
+            assert_eq!(
+                unequipped_by(context, &users),
+                ["memory_user"],
+                "memory_user is named as unequipped"
+            );
+        }
+
+        let kept = Memory::new("k", "t", "c").expect("a valid memory");
+        users
+            .put(&MemoryScope::user("alice"), &kept)
+            .await
+            .expect("the store takes alice's memory");
+        let alice = memory_host(
+            context_for_user(Some("alice")),
+            Arc::clone(&users),
+            Arc::new(RecordingSink::new()),
+            Arc::new(ScriptedProvider::new(vec![
+                run_script("c1", LIST_USER_MEMORY_SCRIPT),
+                say("done"),
+            ])),
+        );
+        let mut alice_runner = alice
+            .runner(state_for("t-alice", AgentKind::Work, None))
+            .expect("the mount succeeds once the user role is bound");
+        let alice_output = run(&mut alice_runner, "go").await;
+        assert_eq!(alice_output.response(), "done", "alice's turn completes");
+        let (_, alice_listed) = tool_results(&alice_runner)
+            .into_iter()
+            .next()
+            .expect("a script result");
+        assert_eq!(names(&alice_listed), ["k"], "alice's session sees her own Memory");
+
+        let bob = memory_host(
+            context_for_user(Some("bob")),
+            Arc::clone(&users),
+            Arc::new(RecordingSink::new()),
+            Arc::new(ScriptedProvider::new(vec![
+                run_script("c1", LIST_USER_MEMORY_SCRIPT),
+                say("done"),
+            ])),
+        );
+        let mut bob_runner = bob
+            .runner(state_for("t-bob", AgentKind::Work, None))
+            .expect("the mount succeeds with another user");
+        let bob_output = run(&mut bob_runner, "go").await;
+        assert_eq!(bob_output.response(), "done", "bob's turn completes");
+        let (_, bob_listed) = tool_results(&bob_runner)
+            .into_iter()
+            .next()
+            .expect("a script result");
+        assert_eq!(
+            names(&bob_listed),
+            Vec::<String>::new(),
+            "bob's session does not see alice's Memory"
+        );
     }
 
     // --- Scenario: un retrait explicite permet le montage sans le module ------------------------------------------

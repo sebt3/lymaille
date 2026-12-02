@@ -22,6 +22,14 @@ live: an agent definition carries no module list, and a subagent can only restri
 - `fs`, `shell`, `password`, `quantity`, `crypto`, `http`, `oci`, `feeds`, `prometheus`, `loki` (all off by
   default): relays of the `vynil-core` features of the same name, compiled into `Capabilities`.
 
+## Fixed in 0.5.1
+
+- 0.5.0 is yanked. Through `SessionHost`, a context that did not bind the `user` (or `shared`) role, or bound it to a
+  blank reference, gave the Memory level an empty scope reference, so every user of such a host shared one Memory. The
+  facade now refuses the whole mount when a mounted Memory level has no bound reference (`ToolsetsError::Unequipped`), and every Memory module refuses calls on a `user` or `shared` scope without
+  reference, for hosts that compose by hand too. The facade reads the scope references from the `user` and `shared`
+  roles of the context.
+
 ## Breaking changes in 0.5.0
 
 - `History::push`, `History::push_user_during_turn` and the state mutators take a `Timestamp`: messages are stored with

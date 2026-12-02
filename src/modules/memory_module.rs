@@ -114,6 +114,22 @@ impl<S> Clone for Handle<S> {
 }
 
 impl<S: MemoryStore> Handle<S> {
+    /// Refuses every call of a `user` or `shared` level whose scope has no reference (empty or blank): such a scope would
+    /// merge the Memories of every user. The refusal names the level and comes before any access to the store or the index,
+    /// and emits no event (`agent-sessions/session#DEC-2`, lymaille 0.5.1). The session level is always qualified.
+    fn guard_reference(&self) -> Result<(), Box<EvalAltResult>> {
+        if self.level == MemoryLevel::Session || !self.scope.reference().trim().is_empty() {
+            return Ok(());
+        }
+        Err(Box::new(EvalAltResult::ErrorRuntime(
+            Dynamic::from(format!(
+                "memory level `{}` has no scope reference: its scope is empty, the call is refused",
+                self.level.as_str()
+            )),
+            Position::NONE,
+        )))
+    }
+
     /// The refusal of a call in this level. It names the level and the identifier, never a body.
     fn refused(&self, id: &str, reason: &str) -> ModulesError {
         ModulesError::InvalidMemory {
@@ -328,6 +344,38 @@ fn handle_of<S>(
     }
 }
 
+/// Registers the `search` function of a level: the hits of the index of its scope, read back through the store.
+#[cfg(feature = "embedder")]
+fn register_search<S>(module: &mut Module, handle: Handle<S>)
+where
+    S: MemoryStore + 'static,
+{
+    let _search = module.set_native_fn(
+        "search",
+        move |query: ImmutableString, limit: i64| -> Result<Array, Box<EvalAltResult>> {
+            handle.guard_reference()?;
+            let limit = search_limit(limit)?;
+            if query.trim().is_empty() {
+                return Err(refusal("invalid argument `query`: the query is blank").into());
+            }
+            let Some(index) = handle.index.as_ref() else {
+                let missing = ModulesError::NoIndex {
+                    level: handle.level.as_str().to_owned(),
+                };
+                return Err(runtime_error(&missing).into());
+            };
+            let hits = index
+                .search(query.as_str(), limit)
+                .map_err(|error| Box::new(runtime_error(&error)))?;
+            let found = bridge(handle.stored(hits))?;
+            Ok(found
+                .iter()
+                .map(|(memory, score)| search_value(memory, *score))
+                .collect())
+        },
+    );
+}
+
 /// Assembles the Rhai module of a level: the reading functions always, the writing functions only when `writes`.
 fn assemble<S>(handle: Handle<S>, writes: bool) -> Module
 where
@@ -336,40 +384,17 @@ where
     let mut module = Module::new();
     let list_handle = handle.clone();
     let _list = module.set_native_fn("list", move || -> Result<Array, Box<EvalAltResult>> {
+        list_handle.guard_reference()?;
         let summaries = bridge(list_handle.list())?;
         Ok(summaries.iter().map(summary_value).collect())
     });
     #[cfg(feature = "embedder")]
-    {
-        let search_handle = handle.clone();
-        let _search = module.set_native_fn(
-            "search",
-            move |query: ImmutableString, limit: i64| -> Result<Array, Box<EvalAltResult>> {
-                let limit = search_limit(limit)?;
-                if query.trim().is_empty() {
-                    return Err(refusal("invalid argument `query`: the query is blank").into());
-                }
-                let Some(index) = search_handle.index.as_ref() else {
-                    let missing = ModulesError::NoIndex {
-                        level: search_handle.level.as_str().to_owned(),
-                    };
-                    return Err(runtime_error(&missing).into());
-                };
-                let hits = index
-                    .search(query.as_str(), limit)
-                    .map_err(|error| Box::new(runtime_error(&error)))?;
-                let found = bridge(search_handle.stored(hits))?;
-                Ok(found
-                    .iter()
-                    .map(|(memory, score)| search_value(memory, *score))
-                    .collect())
-            },
-        );
-    }
+    register_search(&mut module, handle.clone());
     let read_handle = handle.clone();
     let _read = module.set_native_fn(
         "read",
         move |id: ImmutableString| -> Result<Dynamic, Box<EvalAltResult>> {
+            read_handle.guard_reference()?;
             let memory = bridge(read_handle.read(id.as_str()))?;
             Ok(memory_value(&memory))
         },
@@ -382,6 +407,7 @@ where
                   title: ImmutableString,
                   body: ImmutableString|
                   -> Result<(), Box<EvalAltResult>> {
+                create_handle.guard_reference()?;
                 bridge(create_handle.create(id.as_str(), title.as_str(), body.as_str()))?;
                 create_handle.changed(id.as_str());
                 Ok(())
@@ -394,6 +420,7 @@ where
                   title: ImmutableString,
                   body: ImmutableString|
                   -> Result<(), Box<EvalAltResult>> {
+                update_handle.guard_reference()?;
                 bridge(update_handle.update(id.as_str(), title.as_str(), body.as_str()))?;
                 update_handle.changed(id.as_str());
                 Ok(())
@@ -403,6 +430,7 @@ where
         let _delete = module.set_native_fn(
             "delete",
             move |id: ImmutableString| -> Result<(), Box<EvalAltResult>> {
+                delete_handle.guard_reference()?;
                 bridge(delete_handle.delete(id.as_str()))?;
                 delete_handle.changed(id.as_str());
                 Ok(())
@@ -678,6 +706,134 @@ mod tests {
             memory_changes(&host.sink).is_empty(),
             "refused calls emit no event"
         );
+    }
+
+    /// A Rhai engine with the module of each given level over the store, with write access or in read-only access.
+    fn engine_over(
+        store: &Arc<InMemoryMemoryStore>,
+        scopes: &MemoryScopes,
+        sink: &Arc<dyn EventSink>,
+        levels: &[MemoryLevel],
+        read_only: bool,
+    ) -> RhaiEngine {
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_millis(1_000)));
+        let mut engine = RhaiEngine::new();
+        for level in levels {
+            let module = if read_only {
+                memory_module_read_only(
+                    *level,
+                    Arc::clone(store),
+                    scopes.clone(),
+                    Arc::clone(sink),
+                    Arc::clone(&clock),
+                )
+            } else {
+                memory_module(
+                    *level,
+                    Arc::clone(store),
+                    scopes.clone(),
+                    Arc::clone(sink),
+                    Arc::clone(&clock),
+                )
+            };
+            let _registered = engine.register_static_module(memory_module_name(*level), Arc::new(module));
+        }
+        engine
+    }
+
+    /// Seeds the empty-reference scopes of the user and shared levels with one Memory each.
+    async fn seed_empty_references(store: &InMemoryMemoryStore) {
+        let kept = Memory::new("m", "Titre", "Corps").expect("a valid test memory");
+        store
+            .put(&MemoryScope::user(""), &kept)
+            .await
+            .expect("the store takes the user memory");
+        store
+            .put(&MemoryScope::shared(""), &kept)
+            .await
+            .expect("the store takes the shared memory");
+    }
+
+    /// Nothing was created in the empty-reference scopes, and the user Memory keeps its body.
+    async fn assert_untouched(store: &InMemoryMemoryStore) {
+        assert!(
+            store
+                .get(&MemoryScope::user(""), "n")
+                .await
+                .expect("the store answers")
+                .is_none(),
+            "no user memory is created"
+        );
+        assert!(
+            store
+                .get(&MemoryScope::shared(""), "n")
+                .await
+                .expect("the store answers")
+                .is_none(),
+            "no shared memory is created"
+        );
+        assert_eq!(
+            store
+                .get(&MemoryScope::user(""), "m")
+                .await
+                .expect("the store answers")
+                .map(|memory| memory.body().to_owned()),
+            Some("Corps".to_owned()),
+            "the user memory is neither read nor changed"
+        );
+    }
+
+    /// Every script must be refused, naming its level and the missing reference.
+    fn assert_refused(engine: &RhaiEngine, reference: &str, scripts: &[(&str, &str)]) {
+        for (level, script) in scripts {
+            let message = error_text(engine.eval::<Dynamic>(script));
+            assert!(
+                message.contains(level) && message.contains("reference"),
+                "{script} with reference {reference:?} names the level {level} and the missing reference: {message}"
+            );
+        }
+    }
+
+    // Scenario: une portée sans référence refuse tout appel
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scope_without_reference_refuses_every_call() {
+        let store = Arc::new(InMemoryMemoryStore::new());
+        seed_empty_references(&store).await;
+        let session = SessionId::new("s-1").expect("a non-empty identifier");
+        let writes = [
+            ("user", "memory_user::list();"),
+            ("user", r#"memory_user::read("m");"#),
+            ("user", r#"memory_user::create("n", "t", "c");"#),
+            ("user", r#"memory_user::update("m", "t", "c");"#),
+            ("user", r#"memory_user::delete("m");"#),
+            ("shared", "memory_shared::list();"),
+            ("shared", r#"memory_shared::read("m");"#),
+            ("shared", r#"memory_shared::create("n", "t", "c");"#),
+            ("shared", r#"memory_shared::update("m", "t", "c");"#),
+            ("shared", r#"memory_shared::delete("m");"#),
+        ];
+        for reference in ["", "   "] {
+            let recording: Arc<RecordingSink> = Arc::new(RecordingSink::new());
+            let shared: Arc<RecordingSink> = Arc::clone(&recording);
+            let sink: Arc<dyn EventSink> = shared;
+            let scopes = MemoryScopes::new(reference, reference, &session);
+            let levels = [MemoryLevel::User, MemoryLevel::Shared, MemoryLevel::Session];
+            let engine = engine_over(&store, &scopes, &sink, &levels, false);
+            assert_refused(&engine, reference, &writes);
+            let read_only = engine_over(&store, &scopes, &sink, &[MemoryLevel::User], true);
+            assert_refused(&read_only, reference, &writes[..2]);
+            assert!(
+                recording.events().is_empty(),
+                "refused calls with reference {reference:?} emit no event"
+            );
+            engine
+                .run(&format!(
+                    r#"memory_session::create("k{}", "t", "c");"#,
+                    reference.len()
+                ))
+                .expect("the session level keeps working without a user or shared reference");
+        }
+        assert_untouched(&store).await;
     }
 
     // Scenario: création d'un identifiant pris
@@ -1215,6 +1371,29 @@ mod search_tests {
         assert!(
             negative.contains("limit"),
             "the negative limit is named: {negative}"
+        );
+    }
+
+    #[test]
+    fn a_scope_without_reference_refuses_search() {
+        let store = Arc::new(InMemoryMemoryStore::new());
+        let index = host_index(&[memory("note", "T", "plage soleil")]);
+        let session = SessionId::new("s-1").expect("a non-empty identifier");
+        let scopes = MemoryScopes::new("", "", &session).with_index(MemoryLevel::User, index);
+        let sink: Arc<dyn EventSink> = Arc::new(NullSink);
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_millis(1_000)));
+        let module = memory_module(MemoryLevel::User, store, scopes, sink, clock);
+        let mut engine = RhaiEngine::new();
+        let _registered =
+            engine.register_static_module(memory_module_name(MemoryLevel::User), Arc::new(module));
+        let outcome = engine.eval::<Array>("memory_user::search(\"plage soleil\", 1)");
+        let message = match outcome {
+            Ok(array) => panic!("the search must be refused, it returned {array:?}"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            message.contains("user") && message.contains("reference"),
+            "the refusal names the level and the missing reference: {message}"
         );
     }
 

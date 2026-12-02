@@ -182,6 +182,11 @@ non-interruption sur le temps.
     - **Consequences:** l'oubli d'équipement est visible à la première exécution, pas en production ; un hôte qui n'équipe pas
       un module le dit dans son code. L'écart d'un toolset est un fait observable par le canal d'événements, sans changer la
       signature de montage. Décision du développeur principal le 2026-12-02.
+    - **Amendé le 2026-12-02 (lymaille 0.5.1, défaut de la 0.5.0) :** la façade tirait la référence des portées `user` et `shared`
+      des rôles de même nom du contexte et rendait une référence vide quand le rôle n'était pas lié : tous les utilisateurs d'un
+      tel hôte partageaient une même mémoire. Un niveau de mémoire sans référence compte désormais comme non équipé, et le module
+      de mémoire refuse tout appel sur une portée `user` ou `shared` sans référence, pour un hôte qui compose à la main aussi.
+      La 0.5.0 est retirée (`yank`). Les portées explicites et l'index par niveau restent à `sebt3/lymaille#29` (0.6).
 
 ## Extension réservée : export de données d'entraînement
 
