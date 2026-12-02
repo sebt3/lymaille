@@ -287,6 +287,7 @@ mod tests {
                 | ToolsetsError::Template { .. }
                 | ToolsetsError::Incompatible { .. }
                 | ToolsetsError::Forbidden { .. }
+                | ToolsetsError::Unequipped { .. }
                 | ToolsetsError::Store(_)
                 | ToolsetsError::Poisoned => panic!("a failure must be InvalidToolset, got {failure:?}"),
                 #[cfg(feature = "embedder")]

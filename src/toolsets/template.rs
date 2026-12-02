@@ -37,6 +37,20 @@ struct NamedText {
 }
 
 impl SessionMeta {
+    /// Replaces the presented toolsets and skills of the metadata, keeping the agent, the start date and the parallel
+    /// count: the host uses it to name only the toolsets it presents (`agent-sessions/session#DEC-2`).
+    #[must_use]
+    pub fn with_presentation(self, toolsets: Vec<(String, String)>, skills: Vec<String>) -> Self {
+        Self {
+            toolsets: toolsets
+                .into_iter()
+                .map(|(name, description)| NamedText { name, description })
+                .collect(),
+            skills,
+            ..self
+        }
+    }
+
     /// Builds the metadata of a session. The toolsets are given as `(name, description)`, the skills by name only, and
     /// `parallel_subagents` is set for a main agent only.
     #[must_use]
@@ -319,6 +333,29 @@ mod tests {
         assert_eq!(
             rendered, "main|2026-10-29T09:00:00Z|k8s-ops:Kubernetes operations;notes:Personal notes;|3",
             "the agent, the start date, the toolsets with their descriptions and the parallel count are rendered"
+        );
+    }
+
+    /// Scenario: `with_presentation` keeps the agent, the date and the parallel count, and replaces the toolsets and skills.
+    #[test]
+    fn with_presentation_replaces_toolsets_and_skills_only() {
+        let replaced = session().with_presentation(
+            vec![("notes".to_owned(), "Personal notes".to_owned())],
+            vec!["triage".to_owned()],
+        );
+        let rendered = render_prompt(
+            "{{session.agent_id}}|{{session.started_at}}|{{#each session.toolsets}}{{name}};{{/each}}|{{#each session.skills}}{{this}};{{/each}}|{{session.parallel_subagents}}",
+            &context(&[], &[]),
+            &replaced,
+        )
+        .expect("the template renders");
+        assert_eq!(
+            rendered, "main|2026-10-29T09:00:00Z|notes;|triage;|3",
+            "the agent, the date and the parallel count are kept, the toolsets and skills replaced"
+        );
+        assert!(
+            !rendered.contains("k8s-ops") && !rendered.contains("deploy"),
+            "the replaced list is absent from the rendering: {rendered}"
         );
     }
 

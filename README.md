@@ -33,7 +33,11 @@ live: an agent definition carries no module list, and a subagent can only restri
 - `Redactor` is `Clone`, to share one masker between the consumers of a mount.
 
 Additions: `ToolsetContext::role_references` exposes the role bindings; the skill name `rhai-pad` is reserved and
-rejected at registration; `SessionHost` (`src/host.rs`) is a mounting facade over the session collaborators.
+rejected at registration; `SessionHost` (`src/host.rs`) is a mounting facade over the session collaborators. The facade
+refuses to mount when a module of the nature's table has no host equipment (`ToolsetsError::Unequipped`), unless the
+host withdraws it with `SessionHost::without_module`; a toolset that fails assembly is set aside alone and reported by
+`EventKind::ToolsetOmitted`. `SessionMeta::with_presentation` replaces the toolsets and skills of a metadata. Event logs
+written by 0.5.0 may hold `ToolsetOmitted`, which a 0.4 reader cannot deserialize.
 
 Requires Rust 1.95.0 or later, edition 2024.
 

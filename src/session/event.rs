@@ -131,6 +131,14 @@ pub enum EventKind {
         /// Rank of the turn in its session.
         turn: TurnId,
     },
+    /// A toolset was set aside at the mount by the façade, because its assembly failed. Carries the name of the toolset
+    /// and the message of its error, which holds no parameter value nor secret.
+    ToolsetOmitted {
+        /// Name of the toolset set aside.
+        toolset: String,
+        /// Message of the error that set the toolset aside.
+        reason: String,
+    },
 }
 
 /// Event observed by the host: the session it belongs to, the instant it happened and what it reports.
@@ -217,8 +225,8 @@ mod tests {
     use crate::clock::Timestamp;
     use crate::session::{EventSink as _, Outcome, RunId, SessionId, TurnId};
 
-    /// Names of the nineteen variants of [`EventKind`], in the order of [`one_of_each_kind`].
-    const ALL_VARIANTS: [&str; 19] = [
+    /// Names of the twenty variants of [`EventKind`], in the order of [`one_of_each_kind`].
+    const ALL_VARIANTS: [&str; 20] = [
         "TokenUsage",
         "TodoChanged",
         "MemoryChanged",
@@ -238,6 +246,7 @@ mod tests {
         "ResponseTruncated",
         "EmptyResponse",
         "TurnLeaseLost",
+        "ToolsetOmitted",
     ];
 
     fn session() -> SessionId {
@@ -339,7 +348,16 @@ mod tests {
             ("ResponseTruncated", response_truncated_sample()),
             ("EmptyResponse", empty_response_sample()),
             ("TurnLeaseLost", turn_lease_lost_sample()),
+            ("ToolsetOmitted", toolset_omitted_sample()),
         ]
+    }
+
+    /// A toolset set aside at the mount, because its assembly failed.
+    fn toolset_omitted_sample() -> EventKind {
+        EventKind::ToolsetOmitted {
+            toolset: "k8s".to_owned(),
+            reason: "missing role `k8s`".to_owned(),
+        }
     }
 
     /// The lease of the active turn was lost, its turn carried like in `TurnStarted`.
@@ -412,6 +430,7 @@ mod tests {
             EventKind::ResponseTruncated { .. } => "ResponseTruncated",
             EventKind::EmptyResponse { .. } => "EmptyResponse",
             EventKind::TurnLeaseLost { .. } => "TurnLeaseLost",
+            EventKind::ToolsetOmitted { .. } => "ToolsetOmitted",
         }
     }
 
@@ -467,7 +486,7 @@ mod tests {
         let kinds = one_of_each_kind();
         assert!(
             kinds.iter().map(|(name, _)| *name).eq(ALL_VARIANTS),
-            "the samples must cover each of the nineteen variants of EventKind, in order"
+            "the samples must cover each of the twenty variants of EventKind, in order"
         );
         for (name, kind) in &kinds {
             assert_eq!(

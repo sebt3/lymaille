@@ -11,10 +11,12 @@ Exposes:
   @render_prompt
   @render_skill
   @SessionMeta
+  @SessionMeta::with_presentation
   @check_template
 
 Accepts:
   @SessionMeta::new: l'identifiant de l'agent, la date de début de la session (texte posé par l'hôte), les toolsets de la session (nom, description), les noms des skills de la session et, pour un agent principal, le nombre de sous-agents parallélisables (`agent-sessions/delegation#FR-11`).
+  @SessionMeta::with_presentation: les toolsets (nom, description) et les noms de skills qui remplacent ceux de la métadonnée ; l'identifiant de l'agent, la date de début et le nombre de sous-agents sont conservés. Sert à la façade (../host.sdd) pour ne nommer que les toolsets présentés.
   @render_prompt: le gabarit du prompt système, un @ResolvedContext et un @SessionMeta.
   @render_skill: un @Skill, le nom du toolset auquel il est rattaché, un @ResolvedContext et un @SessionMeta ; rend description et corps rendus. `context.params` y est le contexte partagé recouvert des paramètres résolus du toolset (surcharge, puis contexte, puis défaut du toolset, `./toolset_context.sdd`) : un skill voit les valeurs de son propre toolset et d'aucun autre.
   @check_template: un gabarit ; ne rend rien.
@@ -79,3 +81,10 @@ Tasks:
   [x] #5 Décidé le 2026-10-30 par le développeur principal : @check_template ne vérifie que la syntaxe ; une variable absente n'est détectée qu'au rendu (mode strict). Un contrôle à blanc avec des données d'essai est une évolution, hors 0.1.
   [x] #3 Posé : la date de début est un texte fourni par l'hôte (`SessionMeta`), non lue ici (`agent-sessions#NFR-1`).
       Validé le 2026-10-31 (accord du développeur principal).
+  [x] #7 @SessionMeta::with_presentation (revue avant tag 0.5.0, ../host.sdd #3, `DSD session#DEC-2`) : test d'abord (agent, date et sous-agents conservés ; toolsets et skills remplacés, l'ancienne liste absente du rendu d'un gabarit `{{#each session.toolsets}}`), puis la méthode `#[must_use]`, additive.
+      Validé le 2026-12-02 (validator, PASS) : Scenario « la présentation d'une métadonnée se remplace seule » asserté par with_presentation_replaces_toolsets_and_skills_only ; non appliqué par la façade, il rend rouge « toolset écarté seul » (mutation) ; scripts/check complet vert.
+
+Scenario: la présentation d'une métadonnée se remplace seule
+  Given un @SessionMeta de l'agent `main`, démarré à une date, avec trois sous-agents, les toolsets `k8s-ops` et `notes` et les skills `deploy` et `triage`
+  When @SessionMeta::with_presentation le reçoit avec le seul toolset `notes` et le seul skill `triage`, puis un gabarit listant agent, date, toolsets, skills et sous-agents est rendu
+  Then l'agent, la date et les sous-agents sont inchangés ; seuls `notes` et `triage` sont listés, `k8s-ops` et `deploy` absents du rendu

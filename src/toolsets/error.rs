@@ -89,6 +89,13 @@ pub enum ToolsetsError {
         /// Gaps between the requirements and the context, one text per gap.
         issues: Vec<String>,
     },
+    /// A session table module has neither host equipment nor a declared removal, so the session cannot be mounted. Carries
+    /// the names of the modules, in the order of the table.
+    #[error("the session table modules lack host equipment: {}", .modules.join(", "))]
+    Unequipped {
+        /// Names of the modules without equipment, in the order of the table.
+        modules: Vec<String>,
+    },
     /// An agent definition violates a rule of the toolset-creation module. The message names the rule.
     #[error("forbidden by an agent definition rule: {rule}")]
     Forbidden {
@@ -177,6 +184,17 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "invalid skill `nope`: unknown skill name (known: deploy, rhai-pad)"
+        );
+    }
+
+    #[test]
+    fn unequipped_message_names_every_module_in_order() {
+        let error = ToolsetsError::Unequipped {
+            modules: vec!["memory_user".to_owned(), "delegate".to_owned()],
+        };
+        assert_eq!(
+            error.to_string(),
+            "the session table modules lack host equipment: memory_user, delegate"
         );
     }
 

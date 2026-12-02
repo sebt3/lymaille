@@ -149,9 +149,11 @@ non-interruption sur le temps.
   possède (définition d'agent, ToolsetContext résolu, capacités brutes, stores, fournisseur d'inférence, horloge, événements,
   résumeur de compaction éventuel) : modules et outils natifs selon la nature de la session, `session_context()`, prompt système
   rendu, définitions des outils natifs du segment, compaction. Les briques actuelles restent publiques pour un hôte qui compose à
-  la main ; la façade ne cite au modèle aucun élément qu'elle ne monte pas.
-    - **Source:** `sebt3/lymaille#28`, 2026-12-01
-    - **Verified by:** `AC-18`
+  la main ; la façade ne cite au modèle aucun élément qu'elle ne monte pas. Un module de la table que l'hôte n'équipe pas est un
+  échec de montage, sauf retrait déclaré par l'hôte ; un toolset qui échoue à l'assemblage est écarté seul et signalé, la session se
+  monte avec les autres (`DEC-2`).
+    - **Source:** `sebt3/lymaille#28`, 2026-12-01 ; amendée le 2026-12-02 (revue avant tag 0.5.0, `DEC-2`)
+    - **Verified by:** `AC-18`, `AC-19`
 
 ## Décisions
 
@@ -166,6 +168,20 @@ non-interruption sur le temps.
       en revanche, l'unicité du tour actif entre processus peut être fournie par une porte de tour partagée que l'hôte branche
       (FR-17). Un hôte sans porte partagée garde la responsabilité décrite ci-dessus.
     - **Source:** user instruction, 2026-10-24
+
+- **DEC-2 - Façade : l'oubli échoue, le défaut d'un toolset n'échoue pas**
+    - **Context:** revue de la 0.5.0 avant tag (2026-12-02). La première livraison de la façade laissait un module de la table
+      non équipé simplement absent du moteur : c'est le symptôme même de `sebt3/lymaille#28` (agents sans mémoire sans
+      qu'aucune erreur ne le dise). À l'inverse, elle faisait échouer tout le montage au premier toolset en échec d'assemblage :
+      un seul toolset hérité (skill `rhai-pad` désérialisé, `sebt3/lymaille#24`) rendait la session inutilisable, contre la règle
+      d'@assemble qui écarte le fautif seul.
+    - **Decision:** (1) un module de la table de la nature dont l'équipement n'est pas fourni est une erreur de montage qui le
+      nomme ; l'hôte qui s'en passe volontairement le déclare par un retrait explicite. (2) un toolset en échec d'assemblage est
+      écarté seul : ni présenté, ni cité par `skill` ; un événement le nomme avec la raison de l'échec, la session se monte avec
+      les autres. Seule l'incompatibilité du contexte avec les exigences des toolsets retenus reste un refus de montage.
+    - **Consequences:** l'oubli d'équipement est visible à la première exécution, pas en production ; un hôte qui n'équipe pas
+      un module le dit dans son code. L'écart d'un toolset est un fait observable par le canal d'événements, sans changer la
+      signature de montage. Décision du développeur principal le 2026-12-02.
 
 ## Extension réservée : export de données d'entraînement
 
@@ -249,6 +265,9 @@ Source: user instruction, 2026-10-24
 - **AC-18:** Une session montée par la façade pour chaque nature annonce `rhai_pad` et `skill`, répond à `session_context()` depuis un
   script, expose exactement les modules que la table des modules natifs donne à cette nature et envoie un prompt rendu. Chaque élément
   que le skill intégré cite répond dans cette session.
+- **AC-19:** Un montage par la façade sans l'équipement d'un module de la table échoue en nommant le module, et réussit sans lui
+  quand l'hôte l'a retiré explicitement ; un toolset en échec d'assemblage n'empêche pas le montage, n'est ni présenté ni cité par
+  `skill`, et un événement le nomme avec sa raison.
 
 ## Réalisation SpecDD
 

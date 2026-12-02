@@ -31,13 +31,13 @@ use crate::modules::{
 };
 use crate::runtime::{RestoredSession, TurnConfig, TurnRunner, rhai_pad_definition};
 use crate::scratchpad::{
-    Capabilities, EngineBuilder, Presentation, Scratchpad, ScratchpadEngine, ScratchpadLimits,
-    ScratchpadResult,
+    Capabilities, EngineBuilder, Presentation, PresentedToolset, Scratchpad, ScratchpadEngine,
+    ScratchpadLimits, ScratchpadResult,
 };
 use crate::secret::DefaultSecretDetector;
 use crate::session::{
-    CancelHandle, EventSink, ModelSnapshot, Redactor, SegmentContext, SessionEdits, SessionId, SessionState,
-    SessionStore, TurnLock,
+    CancelHandle, Event, EventKind, EventSink, ModelSnapshot, Redactor, SegmentContext, SessionEdits,
+    SessionId, SessionState, SessionStore, TurnLock,
 };
 use crate::toolsets::ResolvedContext;
 use crate::toolsets::{
@@ -96,6 +96,7 @@ struct Parts<P, S> {
     collector: Option<Arc<ResultCollector>>,
     builder: Option<Registration>,
     config: Option<Registration>,
+    withdrawn: BTreeSet<String>,
     slot: Arc<InspectionSlot>,
     #[cfg(feature = "embedder")]
     skill_index: Option<SemanticIndex>,
@@ -164,6 +165,7 @@ impl<P: InferenceProvider + Clone, S: SessionStore>
                 collector: None,
                 builder: None,
                 config: None,
+                withdrawn: BTreeSet::new(),
                 slot: Arc::new(InspectionSlot::new()),
                 #[cfg(feature = "embedder")]
                 skill_index: None,
@@ -233,7 +235,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
     }
 
     /// Mounts the `delegate` module over the registry of the host: the launcher lives in the registry
-    /// (`./delegation/run.sdd`). Without it, the module of the table is not mounted, and introspection says so.
+    /// (`./delegation/run.sdd`). Without it, the mount is refused unless the module is withdrawn.
     #[must_use]
     pub fn with_delegate<L: SubagentLauncher>(mut self, registry: Arc<RunRegistry<L>>) -> Self {
         if let Some(main) = MainAgent::from_definition(&self.parts.definition) {
@@ -250,8 +252,8 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
         self
     }
 
-    /// Mounts the `result` module over the collector of the host (`./delegation/result.sdd`). Without it, the module
-    /// of the table is not mounted, and introspection says so.
+    /// Mounts the `result` module over the collector of the host (`./delegation/result.sdd`). Without it, the mount is
+    /// refused unless the module is withdrawn.
     #[must_use]
     pub fn with_result(mut self, collector: Arc<ResultCollector>) -> Self {
         self.parts.collector = Some(collector);
@@ -260,7 +262,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
 
     /// Mounts the `toolset_builder` module of the configuration agent over the draft stores of the host, with the
     /// library secret detector (the same stores as [`builder_registration`]). Without it, the module of the table is
-    /// not mounted, and introspection says so.
+    /// refused unless the module is withdrawn.
     #[must_use]
     pub fn with_toolset_builder<T, D>(mut self, toolsets: T, drafts: D) -> Self
     where
@@ -277,7 +279,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
     }
 
     /// Mounts the `contexts`, `sessions` and `inspect` modules of the configuration agent, over the same stores as
-    /// [`config_registration`]. Without them, the modules of the table are not mounted, and introspection says so.
+    /// [`config_registration`]. Without them, the mount is refused unless those modules are withdrawn.
     #[must_use]
     pub fn with_config_stores<A, T, Y, K, I, X>(
         mut self,
@@ -307,7 +309,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
 
     /// Gives the store of one Memory level: the module of that level of the table is then mounted, its
     /// [`MemoryScopes`] built on the user and shared role references of the context. Without a level's store, the
-    /// module is not mounted, and introspection says so.
+    /// mount is refused when that module is in the table and not withdrawn.
     #[must_use]
     pub fn with_memory_store<M: MemoryStore + 'static>(mut self, level: MemoryLevel, store: Arc<M>) -> Self {
         let sink = Arc::clone(&self.parts.sink);
@@ -320,14 +322,26 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
         self
     }
 
+    /// Withdraws one native module of the table: the module is not mounted, even when its equipment was given, and a
+    /// module the table mounts without equipment (`session`, `todo`) is withdrawn the same way. A name absent of the
+    /// table of the mounted nature is a no-op. Chainable and cumulative (`agent-sessions/session#DEC-2`).
+    #[must_use]
+    pub fn without_module(mut self, name: &str) -> Self {
+        let _added = self.parts.withdrawn.insert(name.to_owned());
+        self
+    }
+
     /// Mounts the session on the state the host built by [`SessionState::new`]: the runner is then ready for
     /// [`TurnRunner::run_turn`].
     ///
     /// # Errors
     ///
-    /// Returns [`ToolsetsError::Incompatible`] when the context does not satisfy the requirements of the selected
-    /// toolsets — role gaps, and context type gaps when the lookup gate was given — in which case nothing is mounted
-    /// nor registered. The other mount failures come back in the [`ToolsetsError`] variant of the failing brick.
+    /// Returns [`ToolsetsError::Unequipped`] when a module of the table has neither equipment nor a withdrawal, naming
+    /// every such module in the order of the table; this check comes first. Returns [`ToolsetsError::Incompatible`]
+    /// when the context does not satisfy the requirements of the selected toolsets — role gaps, and context type gaps
+    /// when the lookup gate was given. In both cases nothing is mounted nor registered. The other mount failures come
+    /// back in the [`ToolsetsError`] variant of the failing brick. A toolset that fails its assembly is set aside and
+    /// does not fail the mount (a [`EventKind::ToolsetOmitted`] is emitted for it).
     pub fn runner(self, state: SessionState) -> Result<TurnRunner<P, C, S>, ToolsetsError> {
         self.mount(state, Scratchpad::new)
     }
@@ -350,23 +364,27 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
         })
     }
 
-    /// The whole mount: selection, resolution, compatibility, assembly, engine, prompt, tools and runner. Nothing is
-    /// mounted nor registered when any step fails.
+    /// The whole mount: equipment, selection, resolution, compatibility, assembly, engine, prompt, tools and runner.
+    /// Nothing is mounted nor registered when any step fails; the omissions of the assembly are emitted, not failures.
     fn mount(
         self,
         state: SessionState,
         make_pad: impl FnOnce(Arc<ScratchpadEngine>) -> Scratchpad,
     ) -> Result<TurnRunner<P, C, S>, ToolsetsError> {
         let Self { mut parts, strategy } = self;
+        let missing = unequipped(&parts, &state);
+        if !missing.is_empty() {
+            return Err(ToolsetsError::Unequipped { modules: missing });
+        }
         let limits = sandbox_limits(&parts.definition);
         let selected = select(&parts);
         let resolved = parts.context.resolve(defaults(&selected))?;
         check(&parts, &selected)?;
         let assembled = assemble(&selected, &parts.capabilities, &resolved, &limits);
-        if let Some(failure) = assembled.failures().first() {
-            return Err(copied(failure));
-        }
-        let prompt = render_prompt(parts.definition.prompt(), &resolved, &parts.meta)?;
+        let omitted = omissions(assembled.failures());
+        let presented = presented_toolsets(&selected, assembled.presentation());
+        let session_meta = presented_meta(&parts.meta, &presented);
+        let prompt = render_prompt(parts.definition.prompt(), &resolved, &session_meta)?;
         let (engine, edits) = build_engine(
             &mut parts,
             assembled.into_presentation(),
@@ -383,8 +401,12 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
         let builtin = builtin_rhai_pad_skill(&limits)?;
         #[cfg(feature = "embedder")]
         let skill_index = parts.skill_index.take();
+        let (sink, clock, id) = (
+            Arc::clone(&parts.sink),
+            Arc::clone(&parts.clock),
+            state.id().clone(),
+        );
         let Parts {
-            meta,
             store,
             provider,
             profile,
@@ -400,10 +422,10 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
             )
         )]
         let mut tool = SkillTool::new(
-            presented_skills(&selected),
+            presented_skills(&presented),
             builtin,
             resolved,
-            meta,
+            session_meta,
             limits.render_cap_chars(),
             Arc::clone(&redactor),
         )?;
@@ -423,6 +445,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
         if let Some(cell) = edits {
             let _wired = runner.with_session_edits(cell);
         }
+        emit_omissions(&sink, &clock, &id, &omitted);
         Ok(runner)
     }
 }
@@ -477,6 +500,84 @@ fn check<P, S>(parts: &Parts<P, S>, selected: &[Toolset]) -> Result<(), Toolsets
         return Ok(());
     }
     Err(ToolsetsError::Incompatible { issues })
+}
+
+/// The modules of the session table that need host equipment they do not get and that are not withdrawn, in the order
+/// of the table. Nothing is mounted while the list is not empty.
+fn unequipped<P, S>(parts: &Parts<P, S>, state: &SessionState) -> Vec<String> {
+    let table = native_modules(
+        parts.definition.kind(),
+        state.parent().is_some(),
+        parts.memory.contains_key(&MemoryLevel::Shared),
+    );
+    table
+        .iter()
+        .filter(|module| !parts.withdrawn.contains(module.name()))
+        .filter(|module| !equipped(parts, module))
+        .map(|module| module.name().to_owned())
+        .collect()
+}
+
+/// Whether the host gave the equipment a module of the table needs; `todo` and `session` need none.
+fn equipped<P, S>(parts: &Parts<P, S>, module: &NativeModule) -> bool {
+    match module {
+        NativeModule::Todo | NativeModule::Session => true,
+        NativeModule::MemorySession => parts.memory.contains_key(&MemoryLevel::Session),
+        NativeModule::MemoryShared => parts.memory.contains_key(&MemoryLevel::Shared),
+        NativeModule::MemoryUser(_) => parts.memory.contains_key(&MemoryLevel::User),
+        NativeModule::Delegate => parts.delegate.is_some(),
+        NativeModule::Result => parts.collector.is_some(),
+        NativeModule::ToolsetBuilder => parts.builder.is_some(),
+        NativeModule::Contexts | NativeModule::Sessions | NativeModule::Inspect => parts.config.is_some(),
+    }
+}
+
+/// The presented toolsets: the ones the presentation of the assembly names, each taken at its first occurrence in the
+/// selection. The set-aside toolsets are not named there, so they never reach the prompt nor the skill tool.
+fn presented_toolsets(selected: &[Toolset], presentation: &Presentation) -> Vec<Toolset> {
+    let named: BTreeSet<&str> = presentation
+        .toolsets()
+        .iter()
+        .map(PresentedToolset::name)
+        .collect();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    selected
+        .iter()
+        .filter(|toolset| named.contains(toolset.name()) && seen.insert(toolset.name()))
+        .cloned()
+        .collect()
+}
+
+/// The toolsets the assembly sets aside, as `(name, reason)`, in the order of the failures. The name is read from
+/// [`ToolsetsError::InvalidToolset`], which assembly always returns; any other failure keeps its text as the name.
+fn omissions(failures: &[ToolsetsError]) -> Vec<(String, String)> {
+    failures
+        .iter()
+        .map(|failure| {
+            let name = if let ToolsetsError::InvalidToolset { name, .. } = failure {
+                name.clone()
+            } else {
+                failure.to_string()
+            };
+            (name, failure.to_string())
+        })
+        .collect()
+}
+
+/// Emits one `ToolsetOmitted` per set-aside toolset on the sink of the session, at the instant of the clock given.
+fn emit_omissions(
+    sink: &Arc<dyn EventSink>,
+    clock: &Arc<dyn Clock>,
+    id: &SessionId,
+    omitted: &[(String, String)],
+) {
+    for (toolset, reason) in omitted {
+        let kind = EventKind::ToolsetOmitted {
+            toolset: toolset.clone(),
+            reason: reason.clone(),
+        };
+        sink.emit(Event::new(id.clone(), clock.now(), kind));
+    }
 }
 
 /// The scratchpad limits of the session: the sandbox of the definition over the library defaults.
@@ -562,8 +663,8 @@ fn register_module(builder: EngineBuilder, name: &'static str, module: Module) -
     })
 }
 
-/// Registers the module of one Memory level, when its store was given; the module is then simply absent of the
-/// engine, which `modules()` shows.
+/// Registers the module of one Memory level when its store was given. A missing store is refused at mount, unless the
+/// module is withdrawn; a withdrawn module is skipped by the caller.
 fn mount_memory<P, S>(
     builder: EngineBuilder,
     parts: &mut Parts<P, S>,
@@ -578,8 +679,7 @@ fn mount_memory<P, S>(
     register_module(builder, memory_module_name(level), factory(scopes, access))
 }
 
-/// Mounts one table module whose equipment may be absent: with the module, it is registered; without, it is simply
-/// absent of the engine, which `modules()` shows — never silently.
+/// Mounts one table module from its equipment, already checked at mount: registered when the equipment is there.
 fn option_module(builder: EngineBuilder, name: &'static str, module: Option<Module>) -> EngineBuilder {
     match module {
         Some(module) => register_module(builder, name, module),
@@ -594,6 +694,21 @@ fn option_registration(builder: EngineBuilder, taken: Option<Registration>, id: 
     };
     let id = id.clone();
     builder.with_registration(move |engine| registration(id.clone(), engine))
+}
+
+/// The session metadata of the presented toolsets only: their names and descriptions, and the names of their skills.
+/// The omitted toolsets are never named to the model.
+fn presented_meta(meta: &SessionMeta, presented: &[Toolset]) -> SessionMeta {
+    meta.clone().with_presentation(
+        presented
+            .iter()
+            .map(|toolset| (toolset.name().to_owned(), toolset.description().to_owned()))
+            .collect(),
+        presented
+            .iter()
+            .flat_map(|toolset| toolset.skills().keys().cloned())
+            .collect(),
+    )
 }
 
 /// The skills of the selected toolsets, each with its toolset, for the `skill` tool.
@@ -614,8 +729,9 @@ fn presented_skills(selected: &[Toolset]) -> Vec<(String, Skill)> {
 /// The engine of a mount and the edits cell of its `session` module, when that module was mounted.
 type Mounted = (Arc<ScratchpadEngine>, Option<Arc<SessionEdits>>);
 
-/// Mounts the engine of the session: the exact native modules of the nature table whose equipment was given, beside
-/// the presentation of the toolsets, with `session_context()` registered. Returns the shared engine and the edits
+/// Mounts the engine of the session: the exact native modules of the nature table, less the withdrawn ones, beside the
+/// presentation of the toolsets, with `session_context()` registered. The equipment was checked before, so a module
+/// that is not withdrawn finds its equipment here. Returns the shared engine and the edits
 /// cell when the `session` module was mounted.
 fn build_engine<P, S>(
     parts: &mut Parts<P, S>,
@@ -635,6 +751,9 @@ fn build_engine<P, S>(
     let mut edits = None;
     for module in table {
         let name = module.name();
+        if parts.withdrawn.contains(name) {
+            continue;
+        }
         builder = match module {
             NativeModule::Todo => register_module(
                 builder,
@@ -692,53 +811,6 @@ fn build_engine<P, S>(
     Ok((Arc::new(engine), edits))
 }
 
-/// Copies one assemble failure out of the assembled result, so that the mount can give it away.
-fn copied(error: &ToolsetsError) -> ToolsetsError {
-    match error {
-        ToolsetsError::InvalidContextType { name, reason } => ToolsetsError::InvalidContextType {
-            name: name.clone(),
-            reason,
-        },
-        ToolsetsError::InvalidToolset { name, reason, detail } => ToolsetsError::InvalidToolset {
-            name: name.clone(),
-            reason,
-            detail: detail.clone(),
-        },
-        ToolsetsError::InvalidSkill { name, reason, known } => ToolsetsError::InvalidSkill {
-            name: name.clone(),
-            reason,
-            known: known.clone(),
-        },
-        ToolsetsError::InvalidContext { name, reason } => ToolsetsError::InvalidContext {
-            name: name.clone(),
-            reason,
-        },
-        #[cfg(feature = "embedder")]
-        ToolsetsError::InvalidArgument { name, reason } => ToolsetsError::InvalidArgument {
-            name: name.clone(),
-            reason,
-        },
-        #[cfg(feature = "embedder")]
-        ToolsetsError::NoIndex => ToolsetsError::NoIndex,
-        #[cfg(feature = "embedder")]
-        ToolsetsError::Index(message) => ToolsetsError::Index(message.clone()),
-        ToolsetsError::SkillTooLarge { name, cap_chars } => ToolsetsError::SkillTooLarge {
-            name: name.clone(),
-            cap_chars: *cap_chars,
-        },
-        ToolsetsError::Template { name, reason } => ToolsetsError::Template {
-            name: name.clone(),
-            reason: reason.clone(),
-        },
-        ToolsetsError::Incompatible { issues } => ToolsetsError::Incompatible {
-            issues: issues.clone(),
-        },
-        ToolsetsError::Forbidden { rule } => ToolsetsError::Forbidden { rule },
-        ToolsetsError::Store(message) => ToolsetsError::Store(message.clone()),
-        ToolsetsError::Poisoned => ToolsetsError::Poisoned,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -762,8 +834,8 @@ mod tests {
     use crate::runtime::{RHAI_PAD_TOOL, restore_session};
     use crate::scratchpad::{Capabilities, Presentation, ScratchpadEngine, ScratchpadLimits};
     use crate::session::{
-        AgentRef, BoundaryKind, CancelHandle, Message, Provenance, RecordingSink, Redactor, SessionId,
-        SessionKind, SessionResult, SessionState, SessionStore,
+        AgentRef, BoundaryKind, CancelHandle, Event, EventKind, Message, Provenance, RecordingSink, Redactor,
+        SessionId, SessionKind, SessionResult, SessionState, SessionStore,
     };
     use crate::toolsets::{
         ConfigStores, ContextLevel, DraftEntry, DraftKind, DraftStore, InMemoryToolsets, ParamDecl, RoleDecl,
@@ -773,6 +845,9 @@ mod tests {
 
     type Strategy = DefaultStrategy<ProviderSummarizer<Arc<ScriptedProvider>>>;
     type Reply = Result<InferenceResponse, InferenceError>;
+
+    /// The prompt names the presented toolsets and their skills, so that a leak of an omitted toolset shows in it.
+    const LISTING_TEMPLATE: &str = "Toolsets: {{#each session.toolsets}}[{{name}}]{{/each}} Skills: {{#each session.skills}}[{{this}}]{{/each}}.";
 
     /// The rendered prompt names the skills and the context, and keeps no braces of the template.
     const TEMPLATE: &str =
@@ -1034,6 +1109,7 @@ mod tests {
     struct Rig {
         store: SharedStore,
         provider: Arc<ScriptedProvider>,
+        sink: Arc<RecordingSink>,
         host: SessionHost<Arc<ScriptedProvider>, Strategy, SharedStore>,
     }
 
@@ -1045,14 +1121,31 @@ mod tests {
         context: ToolsetContext,
         script: Vec<Reply>,
     ) -> Rig {
-        let mut definition = AgentDefinition::new("main-agent".to_owned(), kind, TEMPLATE.to_owned());
+        rig_with_template(kind, session, toolsets, context, script, TEMPLATE)
+    }
+
+    /// The same host as [`rig`], over the given prompt template.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper: the rig of `rig` plus the prompt template"
+    )]
+    fn rig_with_template(
+        kind: AgentKind,
+        session: &str,
+        toolsets: Vec<Toolset>,
+        context: ToolsetContext,
+        script: Vec<Reply>,
+        template: &str,
+    ) -> Rig {
+        let mut definition = AgentDefinition::new("main-agent".to_owned(), kind, template.to_owned());
         if kind == AgentKind::Work {
             definition = definition.with_delegable(vec!["worker".to_owned()]);
         }
         let store = SharedStore::default();
         let provider = Arc::new(ScriptedProvider::new(script));
         let clock_dyn: Arc<dyn crate::Clock> = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
-        let sink_dyn: Arc<dyn crate::EventSink> = Arc::new(RecordingSink::new());
+        let sink = Arc::new(RecordingSink::new());
+        let sink_dyn: Arc<dyn crate::EventSink> = Arc::<RecordingSink>::clone(&sink);
         let meta = meta_for(&definition, &toolsets);
         let host = SessionHost::new(
             definition,
@@ -1103,6 +1196,7 @@ mod tests {
         Rig {
             store,
             provider,
+            sink,
             host,
         }
     }
@@ -1408,12 +1502,12 @@ mod tests {
         );
     }
 
-    // --- Must: un module de la table dont l'équipement manque n'est pas monté, jamais en silence -------------------
+    // --- Must: un module retiré n'est pas monté et n'est jamais cité au modèle ------------------------------------
 
-    /// A work session mounted without `with_delegate`: the `delegate` module of the work table is absent of the
+    /// A work session mounted without `with_delegate`, the `delegate` module being withdrawn: it is absent of the
     /// engine, and nothing cites it to the model.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_unequipped_module_is_absent_and_never_cited() {
+    async fn a_withdrawn_delegate_is_absent_and_never_cited() {
         let definition = AgentDefinition::new("main-agent".to_owned(), AgentKind::Work, TEMPLATE.to_owned());
         let store = SharedStore::default();
         let provider = Arc::new(ScriptedProvider::new(vec![
@@ -1440,6 +1534,7 @@ mod tests {
         .with_memory_store(MemoryLevel::Session, Arc::new(InMemoryMemoryStore::new()))
         .with_memory_store(MemoryLevel::User, Arc::new(InMemoryMemoryStore::new()));
         let mut runner = host
+            .without_module("delegate")
             .runner(state_for("t-nodelegate", AgentKind::Work, None))
             .expect("the mount succeeds");
         let output = run(&mut runner, "go").await;
@@ -1550,6 +1645,359 @@ mod tests {
             boundaries.last().copied(),
             Some(BoundaryKind::Restore),
             "the changed context opens a Restore segment"
+        );
+    }
+
+    // --- Scenario: un module de la table sans équipement refuse le montage ----------------------------------------
+
+    /// A host of the nature with the session store only: the rest of the equipment of the table is left to the test.
+    fn bare_host(
+        kind: AgentKind,
+        toolsets: Vec<Toolset>,
+        context: ToolsetContext,
+        sink: Arc<RecordingSink>,
+        provider: Arc<ScriptedProvider>,
+    ) -> SessionHost<Arc<ScriptedProvider>, Strategy, SharedStore> {
+        let definition = AgentDefinition::new("main-agent".to_owned(), kind, TEMPLATE.to_owned());
+        let clock_dyn: Arc<dyn crate::Clock> = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
+        let sink_dyn: Arc<dyn crate::EventSink> = sink;
+        let meta = meta_for(&definition, &toolsets);
+        SessionHost::new(
+            definition,
+            context,
+            meta,
+            toolsets,
+            Capabilities::compiled(),
+            SharedStore::default(),
+            provider,
+            profile(),
+            clock_dyn,
+            sink_dyn,
+            Arc::new(Redactor::new()),
+        )
+        .with_memory_store(MemoryLevel::Session, Arc::new(InMemoryMemoryStore::new()))
+    }
+
+    /// A work session without the user memory store nor the delegate equipment is refused: both are named, in the
+    /// order of the table, and nothing is emitted.
+    #[test]
+    fn a_table_module_without_equipment_refuses_the_mount() {
+        let sink = Arc::new(RecordingSink::new());
+        let host = bare_host(
+            AgentKind::Work,
+            vec![deploy_toolset()],
+            context_with("prod", &["deploy"]),
+            Arc::clone(&sink),
+            Arc::new(ScriptedProvider::new(Vec::new())),
+        );
+        let Err(error) = host.runner(state_for("t-unequipped", AgentKind::Work, None)) else {
+            panic!("the mount must be refused: memory_user and delegate have no equipment");
+        };
+        let ToolsetsError::Unequipped { modules } = &error else {
+            panic!("the refusal must be Unequipped, got {error}");
+        };
+        assert_eq!(
+            modules,
+            &["memory_user", "delegate"],
+            "every missing module is named, in the order of the table"
+        );
+        assert!(sink.events().is_empty(), "a refused mount emits nothing");
+    }
+
+    // --- Scenario: un retrait explicite permet le montage sans le module ------------------------------------------
+
+    /// A withdrawn module mounts without its equipment, and the rest of the work table is presented as is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_withdrawn_module_mounts_without_equipment() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            run_script("c1", MODULES_SCRIPT),
+            say("done"),
+        ]));
+        let host = bare_host(
+            AgentKind::Work,
+            vec![deploy_toolset()],
+            context_with("prod", &["deploy"]),
+            Arc::new(RecordingSink::new()),
+            Arc::clone(&provider),
+        )
+        .without_module("memory_user")
+        .without_module("delegate");
+        let mut runner = host
+            .runner(state_for("t-withdrawn", AgentKind::Work, None))
+            .expect("the mount succeeds once the missing modules are withdrawn");
+        let output = run(&mut runner, "go").await;
+        assert_eq!(
+            output.response(),
+            "done",
+            "the turn runs without the withdrawn modules"
+        );
+        let (_, modules) = tool_results(&runner).into_iter().next().expect("a script result");
+        assert_eq!(
+            names(&modules),
+            ["deploy", "memory_session", "session", "todo"],
+            "the presented modules are the work table less the withdrawn ones, got {modules}"
+        );
+    }
+
+    // --- Scenario: le retrait prime sur l'équipement et un nom hors table est sans effet --------------------------
+
+    /// A withdrawal primes over the equipment given, and a name absent of the sub-agent table is inert.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn withdrawal_primes_over_equipment_and_unknown_names_are_inert() {
+        let rig = rig(
+            AgentKind::Sub,
+            "t-primes",
+            vec![deploy_toolset()],
+            context_with("prod", &["deploy"]),
+            vec![run_script("c1", MODULES_SCRIPT), say("done")],
+        );
+        let mut runner = rig
+            .host
+            .without_module("memory_user")
+            .without_module("delegate")
+            .runner(state_for("t-primes", AgentKind::Sub, Some("t-parent")))
+            .expect("the mount succeeds: delegate is not in the sub-agent table");
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.response(), "done");
+        let (_, modules) = tool_results(&runner).into_iter().next().expect("a script result");
+        assert_eq!(
+            names(&modules),
+            ["deploy", "memory_session", "result", "session", "todo"],
+            "memory_user is withdrawn although its store was given, got {modules}"
+        );
+    }
+
+    // --- Scenario: un toolset en échec d'assemblage est écarté seul -----------------------------------------------
+
+    /// A toolset the assembly sets aside falls alone: it is not presented, its skills are not listed, and the sink
+    /// receives its `ToolsetOmitted` before the turn starts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_toolset_failing_assembly_falls_alone() {
+        let rig = rig_with_template(
+            AgentKind::Work,
+            "t-omitted",
+            vec![fine_toolset(), legacy_toolset(), broken_toolset()],
+            context_with("prod", &["fine", "legacy", "broken"]),
+            vec![
+                call_skill("a1", json!({})),
+                run_script("p1", MODULES_SCRIPT),
+                say("done"),
+            ],
+            LISTING_TEMPLATE,
+        );
+        let sink = Arc::clone(&rig.sink);
+        let provider = Arc::clone(&rig.provider);
+        let mut runner = rig
+            .host
+            .runner(state_for("t-omitted", AgentKind::Work, None))
+            .expect("the mount succeeds: the failing toolset falls alone");
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.response(), "done");
+        let requests = provider.requests();
+        let prompt = requests.first().expect("one request").system_prompt();
+        assert!(
+            prompt.contains("[fine]") && !prompt.contains("legacy") && !prompt.contains("broken"),
+            "the prompt names the presented toolset and never the omitted ones: {prompt}"
+        );
+        let results = tool_results(&runner);
+        let (listing, modules) = (&results[0].1, &results[1].1);
+        assert!(
+            listing.contains("deploy"),
+            "the listing names the presented skill: {listing}"
+        );
+        assert!(
+            !listing.contains("oops"),
+            "the skill of the broken toolset is never listed: {listing}"
+        );
+        assert_eq!(
+            listing.matches("rhai-pad").count(),
+            1,
+            "only the built-in skill is listed under that name: {listing}"
+        );
+        let presented = names(modules);
+        assert!(
+            presented.iter().any(|name| name == "fine"),
+            "the presented toolset is mounted: {presented:?}"
+        );
+        assert!(
+            presented.iter().all(|name| name != "legacy" && name != "broken"),
+            "the omitted toolsets are not mounted: {presented:?}"
+        );
+        let events = sink.events();
+        let omitted: Vec<(&str, &str)> = events.iter().filter_map(omission_of).collect();
+        assert_eq!(
+            omitted.len(),
+            2,
+            "exactly two toolsets are omitted, in order: {omitted:?}"
+        );
+        assert_eq!(
+            omitted[0].0, "legacy",
+            "the first omission is the reserved-name toolset"
+        );
+        assert!(
+            omitted[0].1.contains("a skill name is reserved"),
+            "the reason names the reserved-name rule: {}",
+            omitted[0].1
+        );
+        assert_eq!(
+            omitted[1].0, "broken",
+            "the second omission is the toolset that does not compile"
+        );
+        let omitted_at = events
+            .iter()
+            .position(|event| matches!(event.kind, EventKind::ToolsetOmitted { .. }));
+        let started_at = events
+            .iter()
+            .position(|event| matches!(event.kind, EventKind::TurnStarted { .. }));
+        assert!(
+            matches!((omitted_at, started_at), (Some(first), Some(second)) if first < second),
+            "the omission is emitted before the turn starts: {omitted_at:?} {started_at:?}"
+        );
+    }
+
+    /// The toolset and reason of a `ToolsetOmitted` event, when the event is one.
+    fn omission_of(event: &Event) -> Option<(&str, &str)> {
+        let EventKind::ToolsetOmitted { toolset, reason } = &event.kind else {
+            return None;
+        };
+        Some((toolset.as_str(), reason.as_str()))
+    }
+
+    /// The `fine` toolset: the skill `deploy`.
+    fn fine_toolset() -> Toolset {
+        Toolset::new(
+            "fine".to_owned(),
+            "the toolset fine".to_owned(),
+            version(),
+            "fn ping() { `pong` }".to_owned(),
+        )
+        .expect("a valid toolset builds")
+        .with_skill(
+            Skill::new(
+                "deploy".to_owned(),
+                "deploys the pods".to_owned(),
+                "Deploy the app.\n".to_owned(),
+            )
+            .expect("a valid skill builds"),
+        )
+        .expect("a fresh skill is accepted")
+    }
+
+    /// The `legacy` toolset, read from a document written before the rule: its skill `rhai-pad` is reserved, so the
+    /// assembly sets it aside (`agent-sessions/toolsets#AC-21`).
+    fn legacy_toolset() -> Toolset {
+        serde_json::from_value(json!({
+            "name": "legacy",
+            "description": "a toolset written before the rule",
+            "version": "1.0.0",
+            "source": "fn f() { 1 }",
+            "skills": {"rhai-pad": {
+                "name": "rhai-pad",
+                "description": "mine is mine",
+                "body": "not the built-in one",
+                "metadata": {},
+                "annexes": {}
+            }},
+            "requirements": {},
+            "params": {},
+            "roles": {},
+            "dependencies": []
+        }))
+        .expect("a document written before the rule deserializes")
+    }
+
+    /// The `broken` toolset: its module does not compile, so the assembly sets it aside; it carries the skill `oops`.
+    fn broken_toolset() -> Toolset {
+        Toolset::new(
+            "broken".to_owned(),
+            "the toolset broken".to_owned(),
+            version(),
+            "fn oops( {".to_owned(),
+        )
+        .expect("a valid toolset builds")
+        .with_skill(
+            Skill::new(
+                "oops".to_owned(),
+                "a skill of a broken module".to_owned(),
+                "Never listed.\n".to_owned(),
+            )
+            .expect("a valid skill builds"),
+        )
+        .expect("a fresh skill is accepted")
+    }
+
+    /// A mount that fails after the assembly emits nothing: the omissions are reported once the mount succeeds.
+    #[test]
+    fn a_failed_mount_after_assembly_emits_nothing() {
+        let rig = rig_with_template(
+            AgentKind::Work,
+            "t-failed",
+            vec![fine_toolset(), legacy_toolset()],
+            context_with("prod", &["fine", "legacy"]),
+            Vec::new(),
+            "{{context.params.absent}}",
+        );
+        let sink = Arc::clone(&rig.sink);
+        let Err(error) = rig.host.runner(state_for("t-failed", AgentKind::Work, None)) else {
+            panic!("the mount must fail: the prompt names an absent variable");
+        };
+        assert!(
+            matches!(error, ToolsetsError::Template { .. }),
+            "the refusal is the template one, got {error}"
+        );
+        let omitted = sink
+            .events()
+            .iter()
+            .filter(|event| omission_of(event).is_some())
+            .count();
+        assert_eq!(omitted, 0, "a failed mount emits no ToolsetOmitted");
+    }
+
+    /// Two toolsets under one name: only the first is presented, with its skills; the second is set aside.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repeated_name_presents_its_first_toolset_only() {
+        let second = Toolset::new(
+            "fine".to_owned(),
+            "the second fine".to_owned(),
+            version(),
+            "fn pong() { `ping` }".to_owned(),
+        )
+        .expect("a valid toolset builds")
+        .with_skill(
+            Skill::new(
+                "other".to_owned(),
+                "the skill of the second toolset".to_owned(),
+                "Other.\n".to_owned(),
+            )
+            .expect("a valid skill builds"),
+        )
+        .expect("a fresh skill is accepted");
+        let rig = rig_with_template(
+            AgentKind::Work,
+            "t-repeated",
+            vec![fine_toolset(), second],
+            context_with("prod", &["fine"]),
+            vec![call_skill("a1", json!({})), say("done")],
+            LISTING_TEMPLATE,
+        );
+        let provider = Arc::clone(&rig.provider);
+        let mut runner = rig
+            .host
+            .runner(state_for("t-repeated", AgentKind::Work, None))
+            .expect("the mount succeeds: the second toolset falls alone");
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.response(), "done");
+        let requests = provider.requests();
+        let prompt = requests.first().expect("one request").system_prompt();
+        assert!(
+            prompt.contains("[fine]"),
+            "the prompt names the first toolset: {prompt}"
+        );
+        let results = tool_results(&runner);
+        let listing = &results[0].1;
+        assert!(
+            listing.contains("deploy") && !listing.contains("other"),
+            "the listing names the skills of the first toolset only: {listing}"
         );
     }
 }
