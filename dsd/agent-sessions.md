@@ -499,7 +499,8 @@ et `toolsets` ; `context-window` opère sur l'historique de `session`. Aucune d�
       fuit l'adresse (`CON-3`) ; un décorateur de stockage qui réindexe à chaque écriture, écarté : il lierait l'écriture d'une Memory à
       l'inférence.
     - **Consequences:** la dépendance `rig` devient requise par la feature `embedder` (`NFR-5`) ; le contrat que l'hôte implémente pour la
-      recherche est celui de `rig` (version épinglée, comme `CON-2` et `CON-9`) ; lymaille ne déclare aucune localité (local ou externe) de
+      recherche est le port propre à lymaille (`modules` FR-16 amendée), l'index de `rig` épinglé (comme `CON-2` et `CON-9`) n'en étant
+      qu'un adaptateur ; lymaille ne déclare aucune localité (local ou externe) de
       modèle, voir la décision du 2026-11-20 des Open Issues.
     - **Source:** `sebt3/lymaille#18` ; user instruction, 2026-11-20 (recherche sémantique des skills et Memory, appui sur `rig`)
 

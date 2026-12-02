@@ -1,15 +1,15 @@
-//! Semantic search of Memory and skills (`agent-sessions/modules#FR-14`, `FR-15`, `FR-16`, `AC-10`, `AC-11`, `AC-12`,
-//! `agent-sessions#DEC-15`): the index of `rig` that the host builds and maintains, adapted so that its associated type does
-//! not leak, and the texts that the host embeds for a Memory and for a skill. The library stores no vector and reindexes
-//! nothing (`agent-sessions#CON-1`). See `src/modules/semantic.sdd`.
+//! Semantic search of Memory and skills (`agent-sessions/modules#FR-14`, `FR-15`, `FR-16` amended, `AC-10`, `AC-11`,
+//! `AC-12`, `agent-sessions#DEC-15` amended): the port [`SemanticSearch`] that the host implements and provides, the
+//! adapter of an index of `rig` to that port, and the texts that the host embeds for a Memory and for a skill. The
+//! library stores no vector and reindexes nothing (`agent-sessions#CON-1`). See `src/modules/semantic.sdd`.
 
 use std::fmt;
 use std::num::NonZeroUsize;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use rig_core::vector_store::request::Filter;
-use rig_core::vector_store::{VectorSearchRequest, VectorStoreError, VectorStoreIndex};
+use rig_core::vector_store::{VectorSearchRequest, VectorStoreIndex};
+use vynil_core::rt::block_on;
 
 use super::{Memory, ModulesError, ModulesResult};
 
@@ -36,74 +36,127 @@ impl SemanticHit {
     }
 }
 
-/// Object-safe face of a `rig` index: the associated filter type is fixed to the default one, and the future is boxed.
-/// `VectorStoreIndex` has an associated type and returns `impl Future`, so it cannot be a trait object.
-trait Searcher: Send + Sync {
-    /// The identifiers and scores of the `samples` closest documents to `query`, as `top_n_ids` of the index gives them.
-    fn top_n_ids<'call>(&'call self, query: &'call str, samples: u64) -> SearchFuture<'call>;
+/// The semantic search port the host implements and provides.
+///
+/// One implementation by scope of Memory, and one for the skills, built and maintained by the host — a home-grown SQL
+/// index (`pgvector`), a third-party service, or [`SemanticIndex::from_rig`]'s adapter of an index of `rig`
+/// (`agent-sessions/modules#FR-16` amended, `agent-sessions#DEC-15` amended).
+///
+/// The trait is object safe and reduced to what the library consumes: no document type and no type of `rig` appears in
+/// its signature, so an implementat needs no dependency on `rig-core`.
+///
+/// The call is synchronous: the library makes it from its own synchronous functions. The implementat may block; when it
+/// drives an asynchronous client, it follows the same rule as the rest of the library and refuses a `current_thread`
+/// tokio runtime explicitly.
+pub trait SemanticSearch: Send + Sync {
+    /// Returns the identifiers and scores of the results closest to `query`, at most `limit`, as `(score, identifier)`
+    /// pairs in decreasing order of relevance. The library relays this order and rereads the title or description of each
+    /// identifier from the host storage.
+    ///
+    /// The pairs stay unnamed: naming them would add a type to the port that nothing consumes, and the port must stay
+    /// reduced to what the library reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SemanticSearchError`] when the search fails. The message must not carry the query (`agent-sessions#CON-3`).
+    #[expect(
+        clippy::type_complexity,
+        reason = "the port answers plain (score, identifier) pairs so that no implementat needs a type of `rig` or of vectors; naming the pair would widen the public surface (`src/modules/semantic.sdd`)"
+    )]
+    fn search(&self, query: &str, limit: NonZeroUsize) -> Result<Vec<(f64, String)>, SemanticSearchError>;
 }
 
-/// The boxed future of a search of the index, which is `Send` so that the caller may await it on any executor.
-type SearchFuture<'call> =
-    Pin<Box<dyn Future<Output = Result<Vec<(f64, String)>, VectorStoreError>> + Send + 'call>>;
+/// The failure of the host's semantic search port. It carries the message of the failure, never the query
+/// (`agent-sessions#CON-3`).
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{message}")]
+#[non_exhaustive]
+pub struct SemanticSearchError {
+    message: String,
+}
 
-/// The adapter of one index of `rig` to [`Searcher`].
-struct Adapter<I> {
+impl SemanticSearchError {
+    /// Builds the failure of the port from its message. The message must not carry the query, a Memory body or a secret.
+    #[must_use]
+    pub fn new(message: &str) -> Self {
+        Self {
+            message: message.to_owned(),
+        }
+    }
+}
+
+/// The adapter of one index of `rig` to [`SemanticSearch`]: the query goes to `top_n_ids` (never `top_n`, so no document
+/// type is imposed), and the asynchronous index is driven here by `vynil_core::rt::block_on`, which refuses a
+/// `current_thread` runtime explicitly like the rest of the library. Embedding of the query keeps the guard rails of the
+/// [`EmbedderModel`](crate::EmbedderModel) the host gave to the index (`agent-sessions#DEC-15` amended).
+struct RigAdapter<I> {
     index: I,
 }
 
-impl<I> Searcher for Adapter<I>
+impl<I> SemanticSearch for RigAdapter<I>
 where
     I: VectorStoreIndex<Filter = Filter<serde_json::Value>> + 'static,
 {
-    fn top_n_ids<'call>(&'call self, query: &'call str, samples: u64) -> SearchFuture<'call> {
-        Box::pin(async move {
-            let request = VectorSearchRequest::builder()
-                .query(query.to_owned())
-                .samples(samples)
-                .build();
-            self.index.top_n_ids(request).await
-        })
+    fn search(&self, query: &str, limit: NonZeroUsize) -> Result<Vec<(f64, String)>, SemanticSearchError> {
+        let samples = u64::try_from(limit.get()).unwrap_or(u64::MAX);
+        let request = VectorSearchRequest::builder()
+            .query(query.to_owned())
+            .samples(samples)
+            .build();
+        match block_on(self.index.top_n_ids(request)) {
+            Ok(found) => found.map_err(|error| SemanticSearchError::new(&error.to_string())),
+            Err(error) => Err(SemanticSearchError::new(&error.to_string())),
+        }
     }
 }
 
 /// The semantic index of one scope of Memory, or of the skills, that the host provides.
 ///
-/// It wraps an index of `rig` built by the host with the embedding model of its choice, and queries it by identifiers
-/// only: the library imposes no document type on the index. The library neither builds nor updates the index. After a
-/// `create`, `update` or `delete` of a Memory, a search reflects the change only once the host has reindexed it; the
-/// `MemoryChanged` event of the session is what tells the host (`agent-sessions#DEC-15`).
+/// It stands on the [`SemanticSearch`] port that the host implements, or on [`SemanticIndex::from_rig`] for an index of
+/// `rig` built by the host with the embedding model of its choice. Queries go by identifiers only: the library imposes no
+/// document type on the host index. The library neither builds nor updates the index. After a `create`, `update` or
+/// `delete` of a Memory, a search reflects the change only once the host has reindexed it; the `MemoryChanged` event of
+/// the session is what tells the host (`agent-sessions#DEC-15`).
 ///
-/// The index is shared: cloning it shares the same index. Its `Debug` output shows nothing of the index.
+/// The index is shared: cloning it shares the same port. Its `Debug` output shows nothing of the index.
 #[derive(Clone)]
 pub struct SemanticIndex {
-    searcher: Arc<dyn Searcher>,
+    searcher: Arc<dyn SemanticSearch>,
 }
 
 impl SemanticIndex {
-    /// Wraps an index of `rig` whose filter is the default one. The index is kept as it is: the library never writes to it.
+    /// Wraps the port implementation of the host, given as a shared pointer. The implementation is kept as it is: the
+    /// library never writes to it.
     #[must_use]
-    pub fn new<I>(index: I) -> Self
+    pub fn new(searcher: Arc<dyn SemanticSearch>) -> Self {
+        Self { searcher }
+    }
+
+    /// Wraps an index of `rig` whose filter is the default one: the adapter of the port to `VectorStoreIndex::top_n_ids`
+    /// (`agent-sessions#DEC-15` amended). Hosts that only see `rig` keep this path, with the behaviour of the former
+    /// constructor. The index is kept as it is: the library never writes to it.
+    #[must_use]
+    pub fn from_rig<I>(index: I) -> Self
     where
         I: VectorStoreIndex<Filter = Filter<serde_json::Value>> + 'static,
     {
         Self {
-            searcher: Arc::new(Adapter { index }),
+            searcher: Arc::new(RigAdapter { index }),
         }
     }
 
-    /// Returns the hits closest to `query`, at most `limit`, in decreasing order of relevance. An identifier that the index
-    /// holds is returned as it is; the caller decides whether it still exists.
+    /// Returns the hits closest to `query`, at most `limit`, in the order of the port. An identifier that the port holds
+    /// is returned as it is; the caller decides whether it still exists.
+    ///
+    /// The call is synchronous: it queries [`SemanticSearch::search`] directly.
     ///
     /// # Errors
     ///
-    /// Returns [`ModulesError::Index`] when the index fails. The message is the one of the index, without the query.
-    pub async fn search(&self, query: &str, limit: NonZeroUsize) -> ModulesResult<Vec<SemanticHit>> {
-        let samples = u64::try_from(limit.get()).unwrap_or(u64::MAX);
+    /// Returns [`ModulesError::Index`] when the port fails. The message is the one of the port, without the query.
+    pub fn search(&self, query: &str, limit: NonZeroUsize) -> ModulesResult<Vec<SemanticHit>> {
         let found = self
             .searcher
-            .top_n_ids(query, samples)
-            .await
+            .search(query, limit)
             .map_err(|error| ModulesError::Index(error.to_string()))?;
         Ok(found
             .into_iter()
@@ -172,7 +225,7 @@ pub(crate) mod test_support {
                 ((*id).to_owned(), (*text).to_owned(), vec![embedding])
             },
         ));
-        SemanticIndex::new(store.index(EmbedderModel::new(test_embedder)))
+        SemanticIndex::from_rig(store.index(EmbedderModel::new(test_embedder)))
     }
 }
 
@@ -184,12 +237,87 @@ mod tests {
     use rig_core::vector_store::{VectorStoreError, VectorStoreIndex};
     use serde::de::DeserializeOwned;
 
+    use std::sync::Arc;
+
     use super::test_support::index_of;
-    use super::{SemanticIndex, VectorSearchRequest, memory_embedding_text, skill_embedding_text};
+    use super::{
+        SemanticHit, SemanticIndex, SemanticSearch, SemanticSearchError, VectorSearchRequest,
+        memory_embedding_text, skill_embedding_text,
+    };
     use crate::modules::{Memory, ModulesError};
 
     fn size(value: usize) -> NonZeroUsize {
         NonZeroUsize::new(value).expect("a test size is not zero")
+    }
+
+    /// A host implementat of the port: identifiers held with their scores, answered as they are.
+    /// It names no type of `rig` beyond those of the port itself.
+    struct ScriptedSearch {
+        pairs: Vec<(f64, String)>,
+    }
+
+    impl SemanticSearch for ScriptedSearch {
+        fn search(
+            &self,
+            _query: &str,
+            limit: NonZeroUsize,
+        ) -> Result<Vec<(f64, String)>, SemanticSearchError> {
+            Ok(self.pairs.iter().take(limit.get()).cloned().collect())
+        }
+    }
+
+    /// A host implementat of the port whose every query fails with a message of its own.
+    struct DownSearch;
+
+    impl SemanticSearch for DownSearch {
+        fn search(
+            &self,
+            _query: &str,
+            _limit: NonZeroUsize,
+        ) -> Result<Vec<(f64, String)>, SemanticSearchError> {
+            Err(SemanticSearchError::new("the backend is down"))
+        }
+    }
+
+    /// Scenario « un index d'hôte sans aucun type de rig » (the port itself): an implementat that
+    /// names no type of `rig` answers the search, in its own order, and the `Debug` of the index
+    /// shows nothing of it.
+    #[test]
+    fn a_host_implementat_of_the_port_answers_without_any_rig_type() {
+        let searcher: Arc<dyn SemanticSearch> = Arc::new(ScriptedSearch {
+            pairs: vec![(0.9, "close-note".to_owned()), (0.4, "far-note".to_owned())],
+        });
+        let index = SemanticIndex::new(searcher);
+        let hits = index
+            .search("requete", size(3))
+            .expect("the scripted host search answers");
+        let ids: Vec<&str> = hits.iter().map(SemanticHit::id).collect();
+        assert_eq!(ids, ["close-note", "far-note"], "the order of the port is kept");
+        let best = hits.first().expect("two hits are answered");
+        assert!(
+            (best.score() - 0.9).abs() < f64::EPSILON,
+            "the score of the port is kept: {}",
+            best.score()
+        );
+        let shown = format!("{index:?}");
+        assert!(
+            !shown.contains("close-note"),
+            "nothing of the index in the debug output: {shown}"
+        );
+    }
+
+    /// Scenario « une panne du port ne nomme pas la requête » (direct port path): the error is
+    /// `ModulesError::Index` with the message of the port and never the query.
+    #[test]
+    fn a_port_failure_becomes_the_index_error_without_the_query() {
+        let index = SemanticIndex::new(Arc::new(DownSearch));
+        let error = index
+            .search("secret query", size(3))
+            .expect_err("the port is down");
+        assert!(matches!(error, ModulesError::Index(_)), "{error:?}");
+        let shown = error.to_string();
+        assert!(shown.contains("the backend is down"), "{shown}");
+        assert!(!shown.contains("secret query"), "{shown}");
     }
 
     /// An index whose every query fails with a message of its own.
@@ -217,31 +345,38 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn search_ranks_the_close_document_first() {
-        let index = index_of(&[("a", "alpha beta"), ("b", "gamma delta"), ("c", "omega zeta")]).await;
+    /// Builds the index of `rig` a host would give the library, driven on a bare thread: the
+    /// adapter of `from_rig` does its `block_on` there, as it does behind the Rhai functions.
+    fn build(documents: &[(&str, &str)]) -> SemanticIndex {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime builds");
+        runtime.block_on(index_of(documents))
+    }
+
+    #[test]
+    fn search_ranks_the_close_document_first() {
+        let index = build(&[("a", "alpha beta"), ("b", "gamma delta"), ("c", "omega zeta")]);
         let hits = index
             .search("alpha", size(2))
-            .await
             .expect("the index answers the query");
         let best = hits.first().expect("the index holds three documents");
         assert_eq!(best.id(), "a", "the close document comes first");
         assert!(best.score() > 0.0, "the hit carries its score");
     }
 
-    #[tokio::test]
-    async fn search_returns_at_most_the_limit() {
-        let index = index_of(&[("a", "alpha beta"), ("b", "gamma delta"), ("c", "omega zeta")]).await;
+    #[test]
+    fn search_returns_at_most_the_limit() {
+        let index = build(&[("a", "alpha beta"), ("b", "gamma delta"), ("c", "omega zeta")]);
         let hits = index
             .search("alpha", size(1))
-            .await
             .expect("the index answers the query");
         assert_eq!(hits.len(), 1, "one hit at most when the limit is one");
     }
 
-    #[tokio::test]
-    async fn debug_output_shows_nothing_of_the_index() {
-        let index = index_of(&[("a", "alpha beta")]).await;
+    #[test]
+    fn debug_output_shows_nothing_of_the_index() {
+        let index = build(&[("a", "alpha beta")]);
         let shown = format!("{index:?}");
         assert!(
             !shown.contains("alpha"),
@@ -249,12 +384,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn index_failure_carries_its_message_without_the_query() {
-        let index = SemanticIndex::new(Failing);
+    #[test]
+    fn index_failure_carries_its_message_without_the_query() {
+        let index = SemanticIndex::from_rig(Failing);
         let error = index
             .search("secret query", size(3))
-            .await
             .expect_err("the index is down");
         assert!(matches!(error, ModulesError::Index(_)), "{error:?}");
         let shown = error.to_string();
@@ -311,23 +445,215 @@ mod end_to_end {
     use serde_json::{Value, json};
 
     use super::test_support::index_of;
+    use super::{
+        SemanticIndex, SemanticSearch, SemanticSearchError, memory_embedding_text, skill_embedding_text,
+    };
     use crate::agents::AgentKind;
     use crate::clock::{Clock, ManualClock, Timestamp};
     use crate::modules::{
-        InMemoryMemoryStore, Memory, MemoryAccess, MemoryLevel, MemoryScopes, NativeModule, SemanticIndex,
-        memory_embedding_text, memory_module, memory_module_name, native_modules, skill_embedding_text,
+        InMemoryMemoryStore, Memory, MemoryAccess, MemoryLevel, MemoryScopes, NativeModule, memory_module,
+        memory_module_name, native_modules,
     };
     use crate::scratchpad::ScratchpadLimits;
-    use crate::session::{CancelHandle, EventSink, NativeTool, NullSink, Redactor, SessionId};
+    use crate::session::{CancelHandle, EventSink, NativeTool, NullSink, RecordingSink, Redactor, SessionId};
     use crate::toolsets::{
         ContextLevel, SessionMeta, Skill, SkillTool, ToolsetContext, ToolsetsError, builtin_rhai_pad_skill,
     };
 
-    /// A current-thread runtime for building the test indexes, which are asynchronous.
+    /// A host implementat of the port that answers fixed pairs without any type of `rig`.
+    struct PortSearch {
+        pairs: Vec<(f64, String)>,
+    }
+
+    impl SemanticSearch for PortSearch {
+        fn search(
+            &self,
+            _query: &str,
+            limit: std::num::NonZeroUsize,
+        ) -> Result<Vec<(f64, String)>, SemanticSearchError> {
+            Ok(self.pairs.iter().take(limit.get()).cloned().collect())
+        }
+    }
+
+    /// A host implementat of the port whose every query fails with a fixed message.
+    struct PortDown;
+
+    impl SemanticSearch for PortDown {
+        fn search(
+            &self,
+            _query: &str,
+            _limit: std::num::NonZeroUsize,
+        ) -> Result<Vec<(f64, String)>, SemanticSearchError> {
+            Err(SemanticSearchError::new("the backend is down"))
+        }
+    }
+
+    /// Scenario « une panne du port ne nomme pas la requête »: the search of a Memory level answers
+    /// with the message of the port and never the text of the query.
+    #[test]
+    fn a_port_failure_from_a_level_gives_its_message_and_never_the_query() {
+        let store = Arc::new(InMemoryMemoryStore::new());
+        let scopes = scopes_of(
+            "s-1",
+            vec![(MemoryLevel::User, SemanticIndex::new(Arc::new(PortDown)))],
+        );
+        let engine = engine(&store, &scopes, &[MemoryLevel::User]);
+        let error = engine
+            .eval::<Array>("memory_user::search(\"secret query\", 3)")
+            .expect_err("the port is down");
+        let text = error.to_string();
+        assert!(text.contains("the backend is down"), "{text}");
+        assert!(!text.contains("secret query"), "{text}");
+    }
+
+    /// Scenario « un index d'hôte sans aucun type de rig » (the level side): the search of a Memory
+    /// level answers with the identifier of the port implementat and the title of the store.
+    #[test]
+    fn a_level_searches_through_a_host_implementat_without_rig() {
+        let store = Arc::new(InMemoryMemoryStore::new());
+        let index = SemanticIndex::new(Arc::new(PortSearch {
+            pairs: vec![(0.9, "note".to_owned())],
+        }));
+        let scopes = scopes_of("s-1", vec![(MemoryLevel::User, index)]);
+        let engine = engine(&store, &scopes, &[MemoryLevel::User]);
+        engine
+            .run("memory_user::create(\"note\", \"Plage\", \"soleil levant\");")
+            .expect("the memory is created");
+        let found = hits(&engine, "memory_user::search(\"soleil\", 3)");
+        assert_eq!(found.len(), 1, "one hit from the port implementat");
+        assert_eq!(text_of(&found[0], "id"), "note");
+        assert_eq!(
+            text_of(&found[0], "title"),
+            "Plage",
+            "the title comes from the store"
+        );
+    }
+
+    /// The `EventSink` face of a recording sink: the coercion site of the trait object.
+    fn as_sink(sink: Arc<RecordingSink>) -> Arc<dyn EventSink> {
+        sink
+    }
+
+    /// `agent-sessions#CON-3` on the new port path: no error, no `Debug` and no event carries the
+    /// query (nor a body). Task `sebt3/lymaille#25` #7.
+    #[test]
+    fn no_error_debug_or_event_carries_the_query_through_the_port_path() {
+        let store = Arc::new(InMemoryMemoryStore::new());
+        let sink = Arc::new(RecordingSink::new());
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_millis(1_000)));
+        let index = SemanticIndex::new(Arc::new(PortSearch {
+            pairs: vec![(0.9, "note".to_owned())],
+        }));
+        let scopes = scopes_of("s-1", vec![(MemoryLevel::User, index.clone())]);
+        let mut engine = RhaiEngine::new();
+        let module = memory_module(
+            MemoryLevel::User,
+            Arc::clone(&store),
+            scopes,
+            as_sink(Arc::clone(&sink)),
+            Arc::clone(&clock),
+        );
+        let _registered =
+            engine.register_static_module(memory_module_name(MemoryLevel::User), Arc::new(module));
+        engine
+            .run("memory_user::create(\"note\", \"Plage\", \"soleil levant\");")
+            .expect("the memory is created");
+        let after_create = sink.events().len();
+        let found = hits(&engine, "memory_user::search(\"secret query\", 3)");
+        assert_eq!(found.len(), 1, "the port search answered");
+        assert_eq!(sink.events().len(), after_create, "a search emits no event");
+        let recorded = format!("{:?}", sink.events());
+        assert!(
+            !recorded.contains("secret query") && !recorded.contains("soleil levant"),
+            "no event carries the query nor a body: {recorded}"
+        );
+        let shown = format!("{index:?}");
+        assert!(
+            !shown.contains("note"),
+            "the debug shows nothing of the index: {shown}"
+        );
+        let failing = SemanticIndex::new(Arc::new(PortDown));
+        let error = failing
+            .search("secret query", std::num::NonZeroUsize::MIN)
+            .expect_err("the port is down");
+        assert!(!error.to_string().contains("secret query"), "{error}");
+        assert!(!format!("{error:?}").contains("secret query"), "{error:?}");
+    }
+
+    /// Scenario « l'adaptateur rig se comporte comme avant »: an index of `rig` built with an
+    /// `EmbedderModel` over a `TestEmbedder` and plugged by `SemanticIndex::from_rig` answers the
+    /// search of a Memory level as the original constructor did.
+    #[test]
+    fn the_rig_adapter_searches_a_level_as_the_original_constructor_did() {
+        use rig_core::embeddings::Embedding;
+        use rig_core::vector_store::in_memory_store::InMemoryVectorStore;
+
+        use crate::agents::{Embedder as _, EmbedderModel, TestEmbedder};
+
+        let memories = [
+            ("note", "Titre", "plage soleil"),
+            ("autre", "Lecture", "roman policier"),
+        ];
+        let embedder = Arc::new(TestEmbedder::new(
+            std::num::NonZeroUsize::new(64).expect("a test size is not zero"),
+            std::num::NonZeroUsize::new(100).expect("a test size is not zero"),
+        ));
+        let texts: Vec<String> = memories
+            .iter()
+            .map(|(id, title, body)| {
+                let memory = Memory::new(id, title, body).expect("a valid test memory");
+                memory_embedding_text(&memory)
+            })
+            .collect();
+        let vectors = runtime()
+            .block_on(embedder.embed(&texts))
+            .expect("the test embedder does not fail");
+        let rig_store =
+            InMemoryVectorStore::from_documents_with_ids(memories.iter().zip(&texts).zip(vectors).map(
+                |((meta, text), one)| {
+                    let (id, _title, _body) = *meta;
+                    let embedding = Embedding {
+                        document: (*text).clone(),
+                        vec: one.into_vector(),
+                    };
+                    (id.to_owned(), (*text).clone(), vec![embedding])
+                },
+            ));
+        let index = SemanticIndex::from_rig(rig_store.index(EmbedderModel::new(embedder)));
+        let store = Arc::new(InMemoryMemoryStore::new());
+        let scopes = scopes_of("s-1", vec![(MemoryLevel::User, index)]);
+        let engine = engine(&store, &scopes, &[MemoryLevel::User]);
+        for script in [
+            "memory_user::create(\"note\", \"Titre\", \"plage soleil\");",
+            "memory_user::create(\"autre\", \"Lecture\", \"roman policier\");",
+        ] {
+            engine.run(script).expect("the memory is created");
+        }
+        let found = hits(&engine, "memory_user::search(\"plage soleil\", 2)");
+        assert_eq!(
+            text_of(&found[0], "id"),
+            "note",
+            "the close memory comes first, as with the original constructor"
+        );
+        assert_eq!(text_of(&found[0], "title"), "Titre");
+        assert!(
+            found[0]
+                .get("score")
+                .is_some_and(|score| score.clone().as_float().is_ok_and(|score| score > 0.0)),
+            "the hit carries its score: {:?}",
+            found[0]
+        );
+    }
+
+    /// A runtime to drive the asynchronous parts of the tests: the index building, and the calls of the `skill` tool. A
+    /// `multi_thread` runtime: behind `from_rig` the port's `block_on` needs a runtime that may be left while it blocks,
+    /// exactly as a host's runtime must be multi-threaded to search through the `rig` adapter.
     fn runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_current_thread()
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
             .build()
-            .expect("a current-thread runtime builds")
+            .expect("a multi-thread runtime builds")
     }
 
     /// The index a host builds over `(identifier, title, body)` triples, with their embedding texts.

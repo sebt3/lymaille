@@ -31,6 +31,9 @@ pub use memory::{InMemoryMemoryStore, Memory, MemoryLevel, MemoryScope, MemorySt
 pub use memory_module::{MemoryScopes, memory_module, memory_module_name, memory_module_read_only};
 pub use native::{MemoryAccess, NativeModule, native_modules};
 #[cfg(feature = "embedder")]
-pub use semantic::{SemanticHit, SemanticIndex, memory_embedding_text, skill_embedding_text};
+pub use semantic::{
+    SemanticHit, SemanticIndex, SemanticSearch, SemanticSearchError, memory_embedding_text,
+    skill_embedding_text,
+};
 pub use session_module::session_module;
 pub use todo::{TodoItem, TodoList, TodoStatus, todo_module};

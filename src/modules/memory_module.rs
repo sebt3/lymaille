@@ -12,9 +12,9 @@ use std::sync::Arc;
 use rhai::{Array, Dynamic, EvalAltResult, ImmutableString, Map, Module, Position};
 use vynil_core::rt::block_on;
 
-#[cfg(feature = "embedder")]
-use super::SemanticIndex;
 use super::{Memory, MemoryLevel, MemoryScope, MemoryStore, MemorySummary, ModulesError, ModulesResult};
+#[cfg(feature = "embedder")]
+use super::{SemanticHit, SemanticIndex};
 use crate::clock::Clock;
 use crate::session::{Event, EventKind, EventSink, SessionId};
 
@@ -175,17 +175,11 @@ impl<S: MemoryStore> Handle<S> {
         self.store.put(&self.scope, &memory).await
     }
 
-    /// Searches the level through its index: the Memories closest to `query`, with the scores of the index, in the order of
-    /// the index. An identifier that the index holds and the store does not know is skipped, so the count can fall below
-    /// `limit`. The title comes from the store, never from the index.
+    /// Reads back the hits of the port through the store of the level: the title comes from the store. An identifier that
+    /// the index holds and the store does not know is skipped, so the count can fall below `limit`. The port itself is
+    /// queried synchronously by the Rhai function (`agent-sessions/modules#FR-16` amended).
     #[cfg(feature = "embedder")]
-    async fn search(
-        &self,
-        index: &SemanticIndex,
-        query: &str,
-        limit: NonZeroUsize,
-    ) -> ModulesResult<Vec<(Memory, f64)>> {
-        let hits = index.search(query, limit).await?;
+    async fn stored(&self, hits: Vec<SemanticHit>) -> ModulesResult<Vec<(Memory, f64)>> {
         let mut found = Vec::with_capacity(hits.len());
         for hit in hits {
             if let Some(memory) = self.store.get(&self.scope, hit.id()).await? {
@@ -361,7 +355,10 @@ where
                     };
                     return Err(runtime_error(&missing).into());
                 };
-                let found = bridge(search_handle.search(index, query.as_str(), limit))?;
+                let hits = index
+                    .search(query.as_str(), limit)
+                    .map_err(|error| Box::new(runtime_error(&error)))?;
+                let found = bridge(search_handle.stored(hits))?;
                 Ok(found
                     .iter()
                     .map(|(memory, score)| search_value(memory, *score))

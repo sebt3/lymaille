@@ -175,6 +175,14 @@ impl SkillTool {
     /// index is provided, and [`ToolsetsError::Index`] when the index of the host fails, with the message of the index and
     /// never the query.
     #[cfg(feature = "embedder")]
+    #[expect(
+        clippy::unused_async,
+        reason = "the signature of the typed search is fixed by ../toolsets/native.sdd (« les appels typés gardent leur signature »); the port of the index is synchronous since 0.5.0 (sebt3/lymaille#25), so nothing is awaited anymore"
+    )]
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "same signature reason as `unused_async`: this function is seen both as an inherent and as an implementation face by the two variants of the lint"
+    )]
     pub async fn search(&self, query: &str, limit: NonZeroUsize) -> ToolsetsResult<String> {
         if query.trim().is_empty() {
             return Err(invalid_argument("query", "the query is blank"));
@@ -182,7 +190,7 @@ impl SkillTool {
         let Some(index) = self.semantic.as_ref() else {
             return Err(ToolsetsError::NoIndex);
         };
-        let hits = match index.search(query, limit).await {
+        let hits = match index.search(query, limit) {
             Ok(hits) => hits,
             Err(error) => {
                 if let ModulesError::Index(message) = &error {
@@ -1520,7 +1528,7 @@ mod search_tests {
                     ((*name).to_owned(), text.clone(), vec![embedding])
                 },
             ));
-        SemanticIndex::new(store.index(EmbedderModel::new(test_embedder)))
+        SemanticIndex::from_rig(store.index(EmbedderModel::new(test_embedder)))
     }
 
     /// The index of the two skills of the tests: `deploy` (close to its description) and `backup`.
@@ -1566,7 +1574,8 @@ mod search_tests {
         native.call(&arguments, &CancelHandle::new()).await
     }
 
-    #[tokio::test]
+    // The `rig` adapter behind the port drives its index with `block_on`, which needs a multi-thread runtime.
+    #[tokio::test(flavor = "multi_thread")]
     async fn search_gives_the_close_skill_by_name_description_and_score_never_its_body() {
         let tool = tool_with(Some(skill_index().await), Redactor::new());
         let text = answer(&tool, json!({"query": "Deploy to prod"}))
@@ -1590,7 +1599,8 @@ mod search_tests {
         assert_eq!(body.as_deref(), Ok("Run the rollout"), "the body is read by name");
     }
 
-    #[tokio::test]
+    // The `rig` adapter behind the port drives its index with `block_on`, which needs a multi-thread runtime.
+    #[tokio::test(flavor = "multi_thread")]
     async fn limit_caps_the_number_of_results() {
         let tool = tool_with(Some(skill_index().await), Redactor::new());
         let one = answer(&tool, json!({"query": "Deploy to prod", "limit": 1}))
@@ -1642,9 +1652,10 @@ mod search_tests {
         }
     }
 
-    #[tokio::test]
+    // The `rig` adapter behind the port drives its index with `block_on`, which needs a multi-thread runtime.
+    #[tokio::test(flavor = "multi_thread")]
     async fn an_index_failure_is_the_index_error_without_the_query() {
-        let tool = tool_with(Some(SemanticIndex::new(DownIndex)), Redactor::new());
+        let tool = tool_with(Some(SemanticIndex::from_rig(DownIndex)), Redactor::new());
         let error = tool
             .search("secret query", NonZeroUsize::MIN)
             .await
@@ -1734,7 +1745,8 @@ mod search_tests {
         );
     }
 
-    #[tokio::test]
+    // The `rig` adapter behind the port drives its index with `block_on`, which needs a multi-thread runtime.
+    #[tokio::test(flavor = "multi_thread")]
     async fn search_results_are_masked_by_the_redactor_of_the_session() {
         let mut redactor = Redactor::new();
         redactor
