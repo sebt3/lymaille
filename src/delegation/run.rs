@@ -784,8 +784,10 @@ fn fail(collector: &ResultCollector, reason: &str) -> DelegationResult<()> {
 
 /// Drives a batch run (`agent-sessions/delegation#FR-4`).
 ///
-/// The first message of the sub-agent is `task`. After each turn that leaves the collector unconcluded, the fixed reminder
-/// asks for the result again, in the same run. The run stops when the collector is concluded, when a turn fails or is
+/// The first message of the sub-agent is `task`. Each turn is played by [`TurnRunner::run_turn_until`] with the stop
+/// condition "the collector is concluded": an accepted submission ends the turn at once, without a closing request
+/// (`agent-sessions/delegation#FR-15`). After each turn that leaves the collector unconcluded, the fixed reminder asks
+/// for the result again, in the same run. The run stops when the collector is concluded, when a turn fails or is
 /// cancelled, or after `max_turns` turns without a result. `max_turns` of `0` is treated as `1`;
 /// [`DEFAULT_BATCH_MAX_TURNS`] is the usual value. The outcome is the one of the collector: `Valid` needs an accepted result.
 ///
@@ -804,10 +806,12 @@ where
     C: CompactionStrategy,
     S: SessionStore,
 {
+    // A lock that cannot be read counts as "not concluded": the turn then goes on, and the checks after it decide.
+    let concluded = || collector.outcome().is_ok_and(|outcome| outcome.is_some());
     let mut message: &str = task;
     for _turn in 0..max_turns.max(1) {
         match runner
-            .run_turn(message, cancel)
+            .run_turn_until(message, cancel, &concluded)
             .await
             .map(|output| output.outcome())
         {
@@ -855,13 +859,13 @@ mod tests {
     use crate::context::{Budget, ContextResult, DefaultStrategy, Digest, ReplayMode, Summarizer};
     use crate::delegation::{
         DEFAULT_CORRECTIONS, DelegationError, EventHub, ResultCollector, SubagentOutcome, SubagentStatus,
-        Submission,
+        Submission, result_module,
     };
-    use crate::runtime::{TurnConfig, TurnRunner};
+    use crate::runtime::{RHAI_PAD_TOOL, TurnConfig, TurnRunner};
     use crate::scratchpad::{Presentation, Scratchpad, ScratchpadEngine, ScratchpadLimits};
     use crate::session::{
         AgentRef, CancelHandle, Event, EventKind, EventSink, InMemoryStore, Message, ModelSnapshot, Outcome,
-        RecordingSink, Redactor, RunId, SegmentContext, SessionId, SessionState,
+        RecordingSink, Redactor, RunId, SegmentContext, SessionId, SessionState, ToolCall,
     };
 
     /// Identifier of the main session of the tests.
@@ -2690,7 +2694,9 @@ mod tests {
     fn batch_runner<P: InferenceProvider>(
         session: &str,
         provider: P,
+        collector: &Arc<ResultCollector>,
     ) -> TurnRunner<P, DefaultStrategy<NoSummary>, InMemoryStore> {
+        let collector = Arc::clone(collector);
         let profile = ModelProfile::new("profile-batch".to_owned(), "prov".to_owned(), "model".to_owned())
             .with_context_size(100_000)
             .with_replay(ReplayMode::None)
@@ -2702,6 +2708,10 @@ mod tests {
             ModelSnapshot::new("model", ReplayMode::None),
         );
         let engine = ScratchpadEngine::builder(ScratchpadLimits::new(), Presentation::new())
+            .with_registration(move |engine| {
+                let _registered = engine.register_static_module("result", Arc::new(result_module(collector)));
+                Ok(())
+            })
             .build()
             .expect("the engine builds");
         let config = TurnConfig::new(
@@ -2710,7 +2720,8 @@ mod tests {
             Arc::new(RecordingSink::new()),
             CancelHandle::new(),
             Budget::new(100_000, 100, 1000, 1000),
-        );
+        )
+        .with_max_steps(8);
         let state = SessionState::new(
             SessionId::new(session).expect("a non-empty text makes a session identifier"),
             AgentRef::new("sub-agent", "fp-1"),
@@ -2730,11 +2741,138 @@ mod tests {
         )
     }
 
+    /// Scripted sub-agent of the stop-condition scenarios: each model call takes the next reply, and answers `bonjour`
+    /// once the script is exhausted. It keeps the prompt of each call, as text.
+    struct Replies {
+        script: Mutex<VecDeque<InferenceResponse>>,
+        prompts: Mutex<Vec<String>>,
+    }
+
+    impl InferenceProvider for Replies {
+        fn complete(
+            &self,
+            request: InferenceRequest,
+        ) -> impl Future<Output = Result<InferenceResponse, InferenceError>> + Send {
+            lock(&self.prompts).push(format!("{:?}", request.messages()));
+            let next = lock(&self.script).pop_front().unwrap_or_else(|| reply("bonjour"));
+            std::future::ready(Ok(next))
+        }
+    }
+
+    /// A reply that calls the tool `rhai_pad` with `script`, as the sub-agent submits its result.
+    fn call_script(id: &str, script: &str) -> InferenceResponse {
+        InferenceResponse::new(
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall::new(id, RHAI_PAD_TOOL, json!({"script": script}))],
+            ),
+            None,
+        )
+    }
+
+    /// Schema of the stop-condition scenarios: one boolean field.
+    fn ok_schema() -> Value {
+        json!({"type": "object", "required": ["ok"], "properties": {"ok": {"type": "boolean"}}})
+    }
+
     fn batch_collector() -> Arc<ResultCollector> {
         Arc::new(
             ResultCollector::with_default_corrections("answering", &answer_schema())
                 .expect("the answer schema compiles"),
         )
+    }
+
+    // Scenario: une soumission acceptée termine le tour sans requête de clôture
+    #[tokio::test]
+    async fn an_accepted_submission_ends_the_turn_without_a_closing_request() {
+        let collector = Arc::new(
+            ResultCollector::with_default_corrections("checker", &ok_schema()).expect("the schema compiles"),
+        );
+        let provider = Arc::new(Replies {
+            script: Mutex::new(VecDeque::from(vec![
+                call_script("c1", "1 + 1"),
+                call_script("c2", "result::submit(#{ok: true})"),
+                reply("the closing text that is never asked"),
+            ])),
+            prompts: Mutex::new(Vec::new()),
+        });
+        let mut runner = batch_runner(
+            "sub-an_accepted_submission_ends_the_turn_without_a_closing_request",
+            Arc::clone(&provider),
+            &collector,
+        );
+        let outcome = run_batch(
+            &mut runner,
+            "the task",
+            &collector,
+            &CancelHandle::new(),
+            DEFAULT_BATCH_MAX_TURNS,
+        )
+        .await
+        .expect("the batch runs");
+        assert_eq!(
+            outcome.status(),
+            SubagentStatus::Valid,
+            "the accepted result makes the run Valid"
+        );
+        assert_eq!(
+            outcome.result(),
+            Some(&json!({"ok": true})),
+            "the accepted result is kept"
+        );
+        assert_eq!(
+            lock(&provider.prompts).len(),
+            2,
+            "two model calls: the accepted submission ends the turn before a third request"
+        );
+        assert_eq!(runner.state().signals().len(), 1, "a single turn was played");
+    }
+
+    // Scenario: une soumission refusée laisse le tour se poursuivre
+    #[tokio::test]
+    async fn a_refused_submission_lets_the_turn_go_on() {
+        let collector = Arc::new(
+            ResultCollector::with_default_corrections("checker", &ok_schema()).expect("the schema compiles"),
+        );
+        let provider = Arc::new(Replies {
+            script: Mutex::new(VecDeque::from(vec![
+                call_script("c1", "result::submit(#{ok: 1})"),
+                call_script("c2", "result::submit(#{ok: true})"),
+                reply("the closing text that is never asked"),
+            ])),
+            prompts: Mutex::new(Vec::new()),
+        });
+        let mut runner = batch_runner(
+            "sub-a_refused_submission_lets_the_turn_go_on",
+            Arc::clone(&provider),
+            &collector,
+        );
+        let outcome = run_batch(
+            &mut runner,
+            "the task",
+            &collector,
+            &CancelHandle::new(),
+            DEFAULT_BATCH_MAX_TURNS,
+        )
+        .await
+        .expect("the batch runs");
+        assert_eq!(
+            outcome.status(),
+            SubagentStatus::Valid,
+            "the corrected result makes the run Valid"
+        );
+        assert_eq!(
+            outcome.result(),
+            Some(&json!({"ok": true})),
+            "the corrected result is kept"
+        );
+        assert_eq!(
+            lock(&provider.prompts).len(),
+            2,
+            "two model calls in the same turn: the refusal did not stop it"
+        );
+        assert_eq!(runner.state().signals().len(), 1, "a single turn was played");
     }
 
     // Scenario: pilote batch avec correction
@@ -2750,7 +2888,11 @@ mod tests {
             collector: Arc::clone(&collector),
             probe: Arc::clone(&probe),
         };
-        let mut runner = batch_runner("sub-batch_accepts_the_corrected_result_in_the_same_run", provider);
+        let mut runner = batch_runner(
+            "sub-batch_accepts_the_corrected_result_in_the_same_run",
+            provider,
+            &collector,
+        );
         let outcome = run_batch(
             &mut runner,
             "the task",
@@ -2804,7 +2946,11 @@ mod tests {
             collector: Arc::clone(&collector),
             probe: Arc::clone(&probe),
         };
-        let mut runner = batch_runner("sub-batch_fails_after_the_turn_limit_without_result", provider);
+        let mut runner = batch_runner(
+            "sub-batch_fails_after_the_turn_limit_without_result",
+            provider,
+            &collector,
+        );
         let outcome = run_batch(
             &mut runner,
             "the task",
@@ -2841,7 +2987,7 @@ mod tests {
             collector: Arc::clone(&collector),
             probe: Arc::clone(&probe),
         };
-        let mut runner = batch_runner("sub-batch_stops_when_a_turn_fails", provider);
+        let mut runner = batch_runner("sub-batch_stops_when_a_turn_fails", provider, &collector);
         let outcome = run_batch(
             &mut runner,
             "the task",
@@ -2872,7 +3018,11 @@ mod tests {
             collector: Arc::clone(&collector),
             probe: Arc::clone(&probe),
         };
-        let mut runner = batch_runner("sub-batch_ends_as_cancelled_when_its_run_is_cancelled", provider);
+        let mut runner = batch_runner(
+            "sub-batch_ends_as_cancelled_when_its_run_is_cancelled",
+            provider,
+            &collector,
+        );
         let cancel = CancelHandle::new();
         cancel.cancel();
         let outcome = run_batch(
@@ -2909,6 +3059,7 @@ mod tests {
             let mut runner = batch_runner(
                 &format!("sub-batch_turn_limit_is_a_parameter-{max_turns}"),
                 provider,
+                &collector,
             );
             let outcome = run_batch(
                 &mut runner,

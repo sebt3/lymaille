@@ -134,6 +134,12 @@ Source: user instruction, 2026-10-25 ; enveloppe, sujet et invalidation par l'h�
 
 ## Acceptation
 
+- **FR-15 - MUST:** Un run batch s'arrête dès que son résultat est conclu : la conclusion du collecteur pendant un tour
+  (soumission acceptée, ou corrections épuisées) termine ce tour après les résultats d'outils de l'itération, sans nouvelle
+  requête au modèle. Le budget d'itérations d'un tour peut alors dépasser un sans coûter de requête de clôture.
+    - **Source:** relevé chez l'hôte miryad-core le 2026-12-02 (un sous-agent à une itération par tour ne pouvait faire
+      qu'un appel d'outil, la soumission) ; décision du développeur principal le 2026-12-02 (lymaille 0.5.2)
+    - **Verified by:** `AC-11`
 - **AC-1:** Un sous-agent exécuté avec un fournisseur simulé n'expose aucune fonction de délégation, et un agent principal
   ne peut pas désigner un sous-agent absent de sa définition.
 - **AC-2:** Un run de sous-agent rend un résultat qui valide son schéma, ou un échec explicite.
@@ -153,6 +159,9 @@ Source: user instruction, 2026-10-25 ; enveloppe, sujet et invalidation par l'h�
   n'injecte rien.
 - **AC-10:** Une session principale restaurée alors qu'un sous-agent était en cours reçoit un événement « interrompu » qui
   référence la session du sous-agent ; une relance reprend cette session avec son scratchpad et sa todo.
+- **AC-11:** Un sous-agent qui fait un appel d'outil exploratoire puis soumet un résultat accepté, dans un même tour à
+  budget de plusieurs itérations, conclut `Valid` après exactement deux requêtes ; une soumission refusée laisse le tour se
+  poursuivre pour la correction.
 
 ## Réalisation SpecDD
 

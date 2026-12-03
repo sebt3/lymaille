@@ -696,17 +696,38 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         &self.state
     }
 
+    /// Runs one turn for the message `text`, under the cancellation handle `cancel` of the turn: [`Self::run_turn_until`]
+    /// with a stop condition that is never true.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::run_turn_until`].
+    pub async fn run_turn(&mut self, text: &str, cancel: &CancelHandle) -> SessionResult<TurnOutput> {
+        self.run_turn_until(text, cancel, &|| false).await
+    }
+
     /// Runs one turn for the message `text`, under the cancellation handle `cancel` of the turn (the root handle of the
     /// configuration also cancels it). The model is called until a response without tool call; a failure of the model is
     /// an outcome, not an error. A lease lost during the turn (`agent-sessions/session#FR-17`) is an outcome too: the
     /// outcome is `Cancelled`, `TurnLeaseLost` is emitted before `TurnEnded`, and the state is not saved.
+    ///
+    /// The stop condition `stop` is checked after each iteration whose tool calls have run and whose inbox has been
+    /// drained: when it is true, the turn ends `Valid` with the masked content of that iteration's assistant message,
+    /// without a further request (`agent-sessions/delegation#FR-15`). A cancellation during the tools takes precedence and
+    /// ends the turn `Cancelled`. The condition is never checked before the first request, nor on a response without tool
+    /// call, which ends the turn anyway.
     ///
     /// # Errors
     ///
     /// Returns [`crate::SessionError::TurnActive`] when a turn is already active for the session, in which case nothing is
     /// modified, [`crate::SessionError::TurnLock`] when the turn gate of the host fails for a reason of its own, and
     /// [`crate::SessionError::Store`] when the save at the end of the turn fails: the turn is then over.
-    pub async fn run_turn(&mut self, text: &str, cancel: &CancelHandle) -> SessionResult<TurnOutput> {
+    pub async fn run_turn_until(
+        &mut self,
+        text: &str,
+        cancel: &CancelHandle,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> SessionResult<TurnOutput> {
         let permit = self.config.turn_lock.try_begin(self.state.id().clone()).await?;
         let lost = permit.lost();
         let turn = self
@@ -727,7 +748,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             backoff: Backoff::new(),
         };
         self.emitter.emit(EventKind::TurnStarted { turn });
-        let finish = self.drive(&mut run, text).await?;
+        let finish = self.drive(&mut run, text, stop).await?;
         // The last reading of the lease-loss signal, just before the save: cancelled, the save is omitted and the
         // turn ends as a cancellation even though the answer was complete (`agent-sessions/session#FR-17`).
         let lease_lost = lost.is_cancelled();
@@ -772,7 +793,12 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
     }
 
     /// The iterations of the turn, until a final response or a stop.
-    async fn drive(&mut self, run: &mut TurnRun, text: &str) -> SessionResult<Finish> {
+    async fn drive(
+        &mut self,
+        run: &mut TurnRun,
+        text: &str,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> SessionResult<Finish> {
         if let Some(finish) = self.admit(run, text).await? {
             return Ok(finish);
         }
@@ -784,7 +810,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
                 Inference::Response(response) => response,
                 Inference::End(finish) => return Ok(finish),
             };
-            if let Some(finish) = self.handle_response(run, &response).await? {
+            if let Some(finish) = self.handle_response(run, &response, stop).await? {
                 return Ok(finish);
             }
         }
@@ -1051,11 +1077,13 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             .push_message(Message::discarded(cause, masked), self.config.clock.now());
     }
 
-    /// Appends the response to the history, then runs its tool calls. `Some` when the turn ends.
+    /// Appends the response to the history, then runs its tool calls. `Some` when the turn ends: after the tools and the
+    /// drain of the inbox, a true `stop` ends the turn `Valid` with the masked content of this response.
     async fn handle_response(
         &mut self,
         run: &mut TurnRun,
         response: &InferenceResponse,
+        stop: &(dyn Fn() -> bool + Sync),
     ) -> SessionResult<Option<Finish>> {
         let Message::Assistant {
             content,
@@ -1108,6 +1136,9 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             return Ok(Some(Finish::cancelled()));
         }
         self.drain_inbox()?;
+        if stop() {
+            return Ok(Some(Finish::valid(masked_content)));
+        }
         Ok(None)
     }
 
@@ -2985,6 +3016,79 @@ mod tests {
         );
     }
 
+    // Scenario: la condition d'arrêt termine le tour après les outils
+    #[tokio::test]
+    async fn stop_condition_ends_the_turn_after_the_tools() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            run_script("c1", "1"),
+            run_script("c2", "2"),
+            run_script("c3", "3"),
+        ]));
+        let options = Options {
+            max_steps: Some(8),
+            ..Options::named("t-stop")
+        };
+        let (mut runner, parts) = assemble(Arc::clone(&provider), options);
+        // The condition becomes true while the second script runs: its Script event is then recorded.
+        let stop = || {
+            kinds(&parts)
+                .iter()
+                .filter(|kind| matches!(kind, EventKind::Script(_)))
+                .count()
+                >= 2
+        };
+        let output = runner
+            .run_turn_until("go", &CancelHandle::new(), &stop)
+            .await
+            .expect("the turn must run");
+        assert_eq!(
+            output.outcome(),
+            Outcome::Valid,
+            "the stop condition ends the turn validly"
+        );
+        assert_eq!(provider.requests().len(), 2, "exactly two model calls");
+        assert_eq!(
+            roles(&runner).last(),
+            Some(&Message::tool_result("c2", RHAI_PAD_TOOL, "2", None)),
+            "the history ends with the result of the second call"
+        );
+        assert!(
+            runner.state().history().pending_tool_calls().is_empty(),
+            "every tool call has its result"
+        );
+        let saved = parts
+            .store
+            .load(runner.state().id())
+            .await
+            .expect("the store loads")
+            .expect("the state is saved at the end of the turn");
+        assert_eq!(
+            saved.history().messages().len(),
+            runner.state().history().messages().len(),
+            "the saved state is the one of the turn"
+        );
+    }
+
+    // Scenario: une condition toujours fausse ne change rien
+    #[tokio::test]
+    async fn an_always_false_stop_condition_changes_nothing() {
+        let provider = Arc::new(ScriptedProvider::new(vec![run_script("c1", "1"), say("done")]));
+        let (mut with_stop, _parts) = assemble(Arc::clone(&provider), Options::named("t-false-stop"));
+        let never = || false;
+        let stopped = with_stop
+            .run_turn_until("go", &CancelHandle::new(), &never)
+            .await
+            .expect("the turn must run");
+        let plain_provider = Arc::new(ScriptedProvider::new(vec![run_script("c1", "1"), say("done")]));
+        let (mut plain, _plain_parts) = assemble(Arc::clone(&plain_provider), Options::named("t-false-stop"));
+        let unchanged = run(&mut plain, "go").await;
+        assert_eq!(stopped.outcome(), Outcome::Valid, "the turn is valid");
+        assert_eq!(unchanged.outcome(), Outcome::Valid, "the plain turn is valid");
+        assert_eq!(provider.requests().len(), 2, "two model calls with the condition");
+        assert_eq!(plain_provider.requests().len(), 2, "two model calls without it");
+        assert_eq!(stopped.response(), unchanged.response(), "the same answer");
+    }
+
     // Scenario: persistance en fin de tour
     #[tokio::test]
     async fn state_is_saved_at_the_end_of_the_turn() {
@@ -3157,6 +3261,33 @@ mod tests {
             "every tool call has a result, the second one included"
         );
         assert_eq!(provider.requests().len(), 1, "no request after the cancellation");
+    }
+
+    // Scenario: l'annulation prime sur la condition d'arrêt
+    #[tokio::test]
+    async fn cancellation_takes_precedence_over_the_stop_condition() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            run_script("c1", "loop { }"),
+            say("never"),
+        ]));
+        let (mut runner, _parts) = assemble(Arc::clone(&provider), Options::named("t-cancel-stop"));
+        let cancel = CancelHandle::new();
+        let trigger = cancel.clone();
+        let always = || true;
+        let (output, ()) = tokio::join!(runner.run_turn_until("go", &cancel, &always), async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            trigger.cancel();
+        });
+        assert_eq!(
+            output.expect("turn").outcome(),
+            Outcome::Cancelled,
+            "the cancellation during the tool wins over a stop condition that is true"
+        );
+        assert_eq!(provider.requests().len(), 1, "no request after the cancellation");
+        assert!(
+            runner.state().history().pending_tool_calls().is_empty(),
+            "the cancelled call has its result"
+        );
     }
 
     // Scenario: réponse sans outil (la requête porte le prompt système, les tools et le raisonnement rejoué)

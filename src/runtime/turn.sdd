@@ -33,11 +33,13 @@ Accepts:
   @TurnRunner::with_native_tool: `&mut self` et un `Arc<dyn NativeTool>` (../session/native_tool.sdd) ; rend `Result<&mut Self, SessionError>`, chaînable avec `?` ; refuse le nom `rhai_pad` et un nom déjà enregistré par @SessionError::InvalidNativeTool, et le runner reste utilisable après un refus (décision du 2026-10-31).
   @TurnRunner::with_session_edits: une `Arc<SessionEdits>` (../session/edits.sdd) ; chaînable.
   @TurnRunner::run_turn: le texte du message d'entrée et un @CancelHandle propre au tour ; asynchrone.
+  @TurnRunner::run_turn_until: comme @TurnRunner::run_turn, plus une condition d'arrêt `&(dyn Fn() -> bool + Sync)` empruntée pour la durée du tour (lymaille 0.5.2, `agent-sessions/delegation#FR-15`) ; @TurnRunner::run_turn est `run_turn_until` avec une condition toujours fausse.
   @TurnRunner::inbox: aucun argument ; rend le @UserInbox de la session.
   @UserInbox::send: un texte ; ne bloque pas.
 
 Returns:
   @TurnRunner::run_turn: un @TurnOutput : l'issue (@Outcome `Valid`, `Failed` ou `Cancelled`), la réponse finale masquée (vide si annulé ou échec) et le nombre d'appels au modèle.
+  @TurnRunner::run_turn_until: le même @TurnOutput ; un tour arrêté par la condition est `Valid`, sa réponse est le contenu masqué du dernier message d'assistant (vide le plus souvent).
   @TurnRunner::state: l'@SessionState courant (historique, segments, variables et fonctions du pad, compteurs de tokens, signaux du tour).
 
 Raises:
@@ -47,6 +49,7 @@ Raises:
   Les échecs du modèle ne sont pas des erreurs de la fonction : ils donnent un @TurnOutput d'issue `Failed` (erreur permanente ou débordement non résolu) après avoir émis `TurnEnded`.
 
 Must:
+  @TurnRunner::run_turn_until : après qu'une itération a ajouté les résultats de ses appels d'outils (et vidé la boîte de réception), si la condition d'arrêt est vraie, le tour se termine `Valid` avec pour réponse le contenu masqué du message d'assistant de cette itération (vide le plus souvent), sans nouvelle requête ; l'état est sauvegardé comme à toute fin de tour. Une annulation pendant les outils prime (`Cancelled`). Un message que la boîte de réception ajoute à cette itération est conservé dans l'état et lu au tour suivant : la condition d'arrêt prime sur lui (pour `run_batch`, la boîte d'un sous-agent n'est pas alimentée). La condition n'est évaluée qu'à ce point, jamais avant la première requête ni sur une réponse sans appel d'outil (qui termine déjà le tour).
   Au plus un tour actif par session, selon la porte de tour de @TurnConfig (@TurnLock de ../session/turn_gate.sdd) ; sans porte fournie, @TurnGate, partagée par tous les runners du processus, de sorte qu'un tour est actif au plus une fois par session dans le processus quel que soit le runner. Le permis est demandé (asynchrone) avant tout changement d'état et relâché à la fin du tour, y compris sur annulation ou échec.
   Perte de bail (`agent-sessions/session#FR-17`) : le signal @TurnPermit::lost du permis se lit comme le handle d'annulation du tour, avant chaque requête, pendant l'inférence et pendant un script. Annulé, il arrête le tour comme une annulation (aucun appel d'outil sans résultat dans l'historique en mémoire), l'issue est `Cancelled`, l'événement `TurnLeaseLost` est émis une fois avant `TurnEnded`, et @SessionStore::save n'est pas appelé pour ce tour : une autre réplique peut déjà tenir la session, et la reprise est la dernière sauvegarde, comme après un arrêt brutal. Le signal est lu une dernière fois juste avant la sauvegarde de fin de tour ; annulé, la sauvegarde est omise et l'issue est `Cancelled`, même si la réponse était terminée. Le @TurnOutput ne porte aucune erreur : l'hôte distingue la perte par l'événement et restaure la session depuis le stockage plutôt que de réutiliser le runner.
   Limite connue, acceptée : un bail perdu entre la dernière lecture du signal et la fin de @SessionStore::save n'est pas détectable ; l'écriture concurrente reste la responsabilité du stockage de l'hôte (`agent-sessions/session#DEC-1`).
@@ -282,6 +285,21 @@ Scenario: les messages portent l'instant de leur ajout
   When le tour s'exécute puis que l'état est sauvegardé et relu
   Then les messages utilisateur, assistant et résultat d'outil portent les instants posés à l'horloge, dans l'ordre de leur ajout, et aucune requête envoyée au fournisseur ne porte d'horodatage (`agent-sessions/session#AC-17`)
 
+Scenario: la condition d'arrêt termine le tour après les outils
+  Given un runner à `with_max_steps(8)`, un fournisseur scripté qui appelle `rhai_pad` trois fois de suite, et une condition d'arrêt qui devient vraie pendant le deuxième appel d'outil
+  When `run_turn_until` s'exécute
+  Then le tour est `Valid` après exactement deux requêtes, l'historique se termine par le résultat du deuxième appel, et l'état est sauvegardé
+
+Scenario: une condition toujours fausse ne change rien
+  Given le même runner et un fournisseur scripté qui appelle un outil puis répond par un texte
+  When `run_turn_until` s'exécute avec une condition toujours fausse, puis `run_turn` sur un runner identique
+  Then les deux tours sont `Valid`, avec deux requêtes et la même réponse
+
+Scenario: l'annulation prime sur la condition d'arrêt
+  Given un fournisseur scripté qui appelle `rhai_pad`, un script qui annule le tour pendant son exécution, et une condition d'arrêt toujours vraie
+  When `run_turn_until` s'exécute
+  Then l'issue est `Cancelled`, pas `Valid`
+
 Tasks:
   [x] #12 Retrait du double de test `impl InferenceProvider for Arc<ScriptedProvider>` du `mod tests` de ./turn.rs, à la demande de ../agents/inference.sdd #15 (lot 0.3.1-A, `agent-sessions/agents#FR-11`) : l'implémentation blanket d'`inference.rs` entre en conflit de cohérence (E0119) avec ce double, et la délégation est identique (`self.as_ref()`), donc aucun comportement observé ne change. Part hors périmètre d'`inference.sdd`, inscrite ici. Validé le 2026-11-17 (validator : 74 tests `runtime::turn` verts inchangés, harnais intact).
   [x] #9 Réponse vide relancée une fois et raisonnement des réponses écartées conservé (lot 0.2-A3, `agent-sessions/session#FR-16`, `sebt3/lymaille#1` et `#2`) : tests des Scenarios « réponse vide » et « raisonnement tronqué », puis implémentation. Dépend des tâches 0.2-A1 (../session/history.sdd #4) et 0.2-A2 (../session/event.sdd #13). Les `match` exhaustifs sur @Message de `turn.rs` (estimation de caractères, décompte des appels et du raisonnement) traitent `Discarded` pour zéro.
@@ -301,3 +319,5 @@ Tasks:
       Validé le 2026-12-02 (validator, PASS puis test complémentaire sur décision du développeur) : trois Scenarios assertés, mutants « coupe tout venant », « ouverture retirée » et « ouverture à contexte égal » tués ; le mutant « comparaison au premier segment » d'abord survivant est tué par deux tests ajoutés (état fourni avec le contexte du dernier segment, et relance sur un état finissant déjà par `Restore` — pas de second segment ni de seconde frontière). Scripts/check complet vert.
   [x] #14 `sebt3/lymaille#26` (lot 0.5.0, `agent-sessions/session#FR-19`, `AC-17`) : dépend de ../session/history.sdd #5 (signature des ajouts) ; tests du Scenario « les messages portent l'instant de leur ajout », puis implémentation : chaque ajout de la boucle passe l'instant lu à la @Clock de @TurnConfig aux mutateurs d'état ; vérifier par assertion sur la requête capturée qu'aucun horodatage n'y entre.
       Validé le 2026-12-01 (validator, mutant « strip retiré de build_request » tué, instants croissants assertés sur l'état relu ; scripts/check complet vert).
+  [x] #31 lymaille 0.5.2 (`agent-sessions/delegation#FR-15`, décision du développeur principal le 2026-12-02) : tests des Scenario « la condition d'arrêt termine le tour après les outils », « une condition toujours fausse ne change rien » et « l'annulation prime sur la condition d'arrêt » vus échouer, puis @TurnRunner::run_turn_until dans ./turn.rs (vérification après `run_tools` et `drain_inbox` de `handle_response`) ; @TurnRunner::run_turn y délègue. Aucune dépendance de `runtime` vers `delegation` (./runtime.sdd).
+      Validé le 2026-12-03 (validator, PASS) : vérification après run_tools et drain_inbox, run_turn délègue avec une condition toujours fausse, chemin arrêté sauvegardé au point commun de fin de tour ; trois Scenario assertés ; mutants « stop retiré », « stop avant les outils », « sauvegarde omise sur arrêt » et « stop prime sur l'annulation » tués ; aucune dépendance runtime → delegation ; scripts/check complet vert.

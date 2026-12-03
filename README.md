@@ -22,6 +22,16 @@ live: an agent definition carries no module list, and a subagent can only restri
 - `fs`, `shell`, `password`, `quantity`, `crypto`, `http`, `oci`, `feeds`, `prometheus`, `loki` (all off by
   default): relays of the `vynil-core` features of the same name, compiled into `Capabilities`.
 
+## Changed in 0.5.2
+
+- `TurnRunner::run_turn_until(message, cancel, stop)`: after the tool results of an iteration, a true `stop` ends the
+  turn `Valid`, without another request to the model; a cancellation during the tools still wins. `run_turn` is
+  `run_turn_until` with a condition that is never true.
+- `run_batch` plays its turns through `run_turn_until`, stopping once the result collector is concluded: an accepted
+  submission no longer costs a closing request, the turn ends on the tool result and its response is the masked
+  content of the last assistant message (usually empty). A sub-agent may now be given several iterations per turn
+  (`with_max_steps`) and explore before submitting. When a turn allowed more than one iteration, hosts see one request fewer per accepted submission.
+
 ## Fixed in 0.5.1
 
 - 0.5.0 is yanked. Through `SessionHost`, a context that did not bind the `user` (or `shared`) role, or bound it to a
