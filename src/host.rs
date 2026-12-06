@@ -10,26 +10,28 @@
 //! `./runtime/runtime.sdd`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rhai::{Engine as RhaiEngine, Module, Shared};
 use serde_json::Value;
 
 use crate::agents::{AgentDefinition, AgentStore, InferenceProvider, ProviderSummarizer, ResolvedProfile};
-use crate::clock::Clock;
+use crate::clock::{Clock, Timestamp};
 use crate::context::{Budget, CompactionStrategy, DefaultStrategy};
 use crate::delegation::{
-    InferenceLimiter, LocalCounter, MainAgent, ResultCollector, RunRegistry, SubagentLauncher,
-    delegate_module, result_module,
+    DelegationResult, EventHub, InferenceLimiter, LocalCounter, MainAgent, ResultCollector, RunRegistry,
+    SubagentLauncher, TimerSource, WatcherSet, delegate_module, result_module,
 };
 #[cfg(feature = "embedder")]
 use crate::modules::SemanticIndex;
 use crate::modules::{
-    MemoryAccess, MemoryLevel, MemoryScopes, MemoryStore, NativeModule, TodoList, memory_module,
-    memory_module_name, memory_module_read_only, native_modules, session_module, todo_module,
+    McpConnector, McpNotification, MemoryAccess, MemoryLevel, MemoryScopes, MemoryStore, NativeModule,
+    TodoList, memory_module, memory_module_name, memory_module_read_only, native_modules, session_module,
+    todo_module,
 };
-use crate::runtime::{RestoredSession, TurnConfig, TurnRunner, rhai_pad_definition};
+use crate::runtime::{RestoredSession, TurnConfig, TurnRunner, UserInbox, rhai_pad_definition};
 use crate::scratchpad::{
     Capabilities, EngineBuilder, Presentation, PresentedToolset, Scratchpad, ScratchpadEngine,
     ScratchpadLimits, ScratchpadResult,
@@ -67,9 +69,104 @@ const DEFAULT_PROMPT_TOKENS: u64 = 1_000;
 /// `P` is the inference provider, `C` the compaction strategy, given to [`SessionHost::with_compaction`] and
 /// defaulting at construction to [`DefaultStrategy`] over [`ProviderSummarizer`] of the same provider, and `S` the
 /// session store.
+///
+/// The façade is borrowed by [`SessionHost::runner`] and [`SessionHost::restore_runner`] (`sebt3/lymaille#32`): it
+/// survives the mount, keeps advancing with [`SessionHost::tick`] and answering [`SessionHost::restore_delegation`]
+/// between the turns of the runner it mounted. It mounts one runner: the mount consumes the parts only a runner can
+/// hold (the store, the provider, the strategy, the registrations); mount a new façade for another session.
 pub struct SessionHost<P, C, S> {
+    mountable: Mutex<MountSlot<P, C, S>>,
+    common: Common,
+}
+
+/// The parts a mount consumes: everything [`SessionHost::mount`] moves into the runner it builds.
+struct Mountable<P, C, S> {
     parts: Parts<P, S>,
     strategy: C,
+}
+
+/// The mountable slot of a façade: taken at mount, empty afterwards (`sebt3/lymaille#32`).
+type MountSlot<P, C, S> = Option<Mountable<P, C, S>>;
+
+/// The parts the façade keeps across the mount: the delegation handles of `with_events` and `with_mcp_pump`, the
+/// limiter held since `with_delegate`, and the inbox the façade installs in the runner (`sebt3/lymaille#32`).
+struct Common {
+    events: Option<Events>,
+    limiter: Option<Arc<InferenceLimiter>>,
+    pump: Vec<McpPoller>,
+    redactor: Arc<Redactor>,
+    inbox: UserInbox,
+    attached: AtomicBool,
+}
+
+/// The delegation trio given by [`SessionHost::with_events`], each handle shared with the host.
+struct Events {
+    hub: Arc<EventHub>,
+    watchers: Arc<WatcherSet>,
+    timers: Arc<TimerSource>,
+}
+
+/// The synchronous drain of one MCP connector, boxed because [`McpConnector`] is not dyn-compatible.
+type McpPoller = Box<dyn Fn() -> Option<McpNotification>>;
+
+/// What one accepted [`crate::WatcherAction::LaunchTurn`] requests, as reported by [`SessionHost::tick`].
+///
+/// Carries the identifier of the watcher and the fixed text of its demand, never the content of the event that
+/// triggered it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TurnLaunch {
+    watcher: String,
+    text: String,
+}
+
+impl TurnLaunch {
+    /// Builds the launch request of the watcher `watcher`, carrying the fixed message `text`.
+    #[must_use]
+    pub const fn new(watcher: String, text: String) -> Self {
+        Self { watcher, text }
+    }
+
+    /// Identifier of the watcher that asked for the turn.
+    #[must_use]
+    pub fn watcher(&self) -> &str {
+        &self.watcher
+    }
+
+    /// Fixed text of the demand: the message the host should give to the turn it launches.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+/// What one [`SessionHost::tick`] produced: the requests to launch a turn and the identifiers of the watchers whose
+/// predicate failed. Without `with_events`, both lists are empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TickReport {
+    launches: Vec<TurnLaunch>,
+    failures: Vec<String>,
+}
+
+impl TickReport {
+    /// Builds a report from the launch requests and the failing watcher identifiers.
+    #[must_use]
+    pub const fn new(launches: Vec<TurnLaunch>, failures: Vec<String>) -> Self {
+        Self { launches, failures }
+    }
+
+    /// The requests to launch a turn received this tick, in the order the watchers accepted their events.
+    #[must_use]
+    pub fn launches(&self) -> &[TurnLaunch] {
+        &self.launches
+    }
+
+    /// Identifiers of the watchers whose predicate failed this tick, in the order they were evaluated.
+    #[must_use]
+    pub fn failures(&self) -> &[String] {
+        &self.failures
+    }
 }
 
 /// Everything the façade holds before mounting, but the compaction strategy.
@@ -142,74 +239,112 @@ impl<P: InferenceProvider + Clone, S: SessionStore>
             profile.replay(),
         );
         Self {
-            parts: Parts {
-                definition,
-                context,
-                meta,
-                toolsets,
-                capabilities,
-                store,
-                provider,
-                profile,
-                clock,
-                sink,
+            mountable: Mutex::new(Some(Mountable {
+                parts: Parts {
+                    definition,
+                    context,
+                    meta,
+                    toolsets,
+                    capabilities,
+                    store,
+                    provider,
+                    profile,
+                    clock,
+                    sink,
+                    redactor: Arc::clone(&redactor),
+                    cancel: CancelHandle::new(),
+                    budget: None,
+                    max_steps: None,
+                    overrun: None,
+                    turn_lock: None,
+                    gate: None,
+                    memory: BTreeMap::new(),
+                    delegate: None,
+                    collector: None,
+                    builder: None,
+                    config: None,
+                    withdrawn: BTreeSet::new(),
+                    slot: Arc::new(InspectionSlot::new()),
+                    #[cfg(feature = "embedder")]
+                    skill_index: None,
+                },
+                strategy,
+            })),
+            common: Common {
+                events: None,
+                limiter: None,
+                pump: Vec::new(),
                 redactor,
-                cancel: CancelHandle::new(),
-                budget: None,
-                max_steps: None,
-                overrun: None,
-                turn_lock: None,
-                gate: None,
-                memory: BTreeMap::new(),
-                delegate: None,
-                collector: None,
-                builder: None,
-                config: None,
-                withdrawn: BTreeSet::new(),
-                slot: Arc::new(InspectionSlot::new()),
-                #[cfg(feature = "embedder")]
-                skill_index: None,
+                inbox: UserInbox::default(),
+                attached: AtomicBool::new(false),
             },
-            strategy,
         }
     }
 }
 
 impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P, C, S> {
+    /// Locks the mountable slot. A poisoned lock is stepped over with [`PoisonError::into_inner`]: the content is the
+    /// sound equipment of one session, so a panic elsewhere must not hide it.
+    fn lock_mount(&self) -> MutexGuard<'_, MountSlot<P, C, S>> {
+        self.mountable.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `apply` on the mountable parts while no runner has been mounted; a no-op afterwards.
+    fn with_parts(&self, apply: impl FnOnce(&mut Parts<P, S>)) {
+        if let Some(mountable) = &mut *self.lock_mount() {
+            apply(&mut mountable.parts);
+        }
+    }
+
+    /// Takes the parts a mount consumes. Façades mount one runner: after the mount, the parts live in it.
+    fn take_mountable(&self) -> Result<Mountable<P, C, S>, ToolsetsError> {
+        self.lock_mount()
+            .take()
+            .ok_or_else(|| ToolsetsError::InvalidToolset {
+                name: "session host".to_owned(),
+                reason: "this facade already mounted its runner",
+                detail: "a SessionHost mounts one runner: give another session to a new facade".to_owned(),
+            })
+    }
+
     /// Replaces the compaction strategy by the one the host gives, used as such at mount.
     #[must_use]
     pub fn with_compaction<C2: CompactionStrategy>(self, strategy: C2) -> SessionHost<P, C2, S> {
+        let mountable = self.lock_mount().take();
         SessionHost {
-            parts: self.parts,
-            strategy,
+            mountable: Mutex::new(mountable.map(|parts| Mountable {
+                parts: parts.parts,
+                strategy,
+            })),
+            common: self.common,
         }
     }
 
     /// Sets the context budget of the [`crate::TurnConfig`] of the mounted runner.
     #[must_use]
-    pub const fn with_budget(mut self, budget: Budget) -> Self {
-        self.parts.budget = Some(budget);
+    pub fn with_budget(self, budget: Budget) -> Self {
+        self.with_parts(|parts| parts.budget = Some(budget));
         self
     }
 
     /// Sets the maximum number of model calls per turn (see [`crate::TurnConfig::with_max_steps`]).
     #[must_use]
-    pub const fn with_max_steps(mut self, max_steps: u32) -> Self {
-        self.parts.max_steps = Some(max_steps);
+    pub fn with_max_steps(self, max_steps: u32) -> Self {
+        self.with_parts(|parts| parts.max_steps = Some(max_steps));
         self
     }
 
     /// Sets the delay after which `Overrun` is emitted (see [`crate::TurnConfig::with_overrun`]).
     #[must_use]
-    pub const fn with_overrun(mut self, overrun: Duration) -> Self {
-        self.parts.overrun = Some(overrun);
+    pub fn with_overrun(self, overrun: Duration) -> Self {
+        self.with_parts(|parts| parts.overrun = Some(overrun));
         self
     }
 
     /// Sets the turn gate of the host (see [`crate::TurnConfig::with_turn_lock`]).
     #[must_use]
-    pub fn with_turn_lock(mut self, turn_lock: Arc<dyn TurnLock>) -> Self {
-        self.parts.turn_lock = Some(turn_lock);
+    pub fn with_turn_lock(self, turn_lock: Arc<dyn TurnLock>) -> Self {
+        self.with_parts(|parts| parts.turn_lock = Some(turn_lock));
         self
     }
 
@@ -217,8 +352,8 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
     /// the `query` argument.
     #[cfg(feature = "embedder")]
     #[must_use]
-    pub fn with_skill_index(mut self, index: SemanticIndex) -> Self {
-        self.parts.skill_index = Some(index);
+    pub fn with_skill_index(self, index: SemanticIndex) -> Self {
+        self.with_parts(|parts| parts.skill_index = Some(index));
         self
     }
 
@@ -226,37 +361,36 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
     /// context types beside the role gaps; without it, it covers the role gaps only
     /// (`agent-sessions/toolsets#FR-4`, `../toolsets/compat.sdd`).
     #[must_use]
-    pub fn with_context_lookup<F>(mut self, lookup: F) -> Self
+    pub fn with_context_lookup<F>(self, lookup: F) -> Self
     where
         F: Fn(&str) -> Option<ContextType> + Send + Sync + 'static,
     {
-        self.parts.gate = Some(Box::new(lookup));
+        self.with_parts(|parts| parts.gate = Some(Box::new(lookup)));
         self
     }
 
     /// Mounts the `delegate` module over the registry of the host: the launcher lives in the registry
     /// (`./delegation/run.sdd`). Without it, the mount is refused unless the module is withdrawn.
+    ///
+    /// Since `sebt3/lymaille#32` the [`InferenceLimiter`] is built here and held by the façade: the same limiter is
+    /// mounted into the session and advanced by every [`SessionHost::tick`].
     #[must_use]
     pub fn with_delegate<L: SubagentLauncher>(mut self, registry: Arc<RunRegistry<L>>) -> Self {
-        if let Some(main) = MainAgent::from_definition(&self.parts.definition) {
-            let profile = self.parts.profile.clone();
-            let redactor = Arc::clone(&self.parts.redactor);
-            self.parts.delegate = Some(Box::new(move |cancel| {
-                let limiter = Arc::new(InferenceLimiter::new(
-                    profile.concurrency(),
-                    Arc::new(LocalCounter::new()),
-                ));
-                delegate_module(main, registry, limiter, cancel, redactor)
-            }));
-        }
+        let limiter = {
+            let mut mountable = self.lock_mount();
+            mountable
+                .as_mut()
+                .and_then(|mountable| mount_delegate(&mut mountable.parts, registry))
+        };
+        self.common.limiter = limiter;
         self
     }
 
     /// Mounts the `result` module over the collector of the host (`./delegation/result.sdd`). Without it, the mount is
     /// refused unless the module is withdrawn.
     #[must_use]
-    pub fn with_result(mut self, collector: Arc<ResultCollector>) -> Self {
-        self.parts.collector = Some(collector);
+    pub fn with_result(self, collector: Arc<ResultCollector>) -> Self {
+        self.with_parts(|parts| parts.collector = Some(collector));
         self
     }
 
@@ -264,17 +398,19 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
     /// library secret detector (the same stores as [`builder_registration`]). Without it, the module of the table is
     /// refused unless the module is withdrawn.
     #[must_use]
-    pub fn with_toolset_builder<T, D>(mut self, toolsets: T, drafts: D) -> Self
+    pub fn with_toolset_builder<T, D>(self, toolsets: T, drafts: D) -> Self
     where
         T: crate::toolsets::ToolsetStore + 'static,
         D: DraftStore + 'static,
     {
-        let redactor = Arc::clone(&self.parts.redactor);
-        self.parts.builder = Some(Box::new(move |_id, engine| {
-            let detector: Arc<dyn crate::SecretDetector> = Arc::new(DefaultSecretDetector);
-            let registration = builder_registration(toolsets, drafts, (*redactor).clone(), detector);
-            registration(engine)
-        }));
+        self.with_parts(move |parts| {
+            let redactor = Arc::clone(&parts.redactor);
+            parts.builder = Some(Box::new(move |_id, engine| {
+                let detector: Arc<dyn crate::SecretDetector> = Arc::new(DefaultSecretDetector);
+                let registration = builder_registration(toolsets, drafts, (*redactor).clone(), detector);
+                registration(engine)
+            }));
+        });
         self
     }
 
@@ -282,7 +418,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
     /// [`config_registration`]. Without them, the mount is refused unless those modules are withdrawn.
     #[must_use]
     pub fn with_config_stores<A, T, Y, K, I, X>(
-        mut self,
+        self,
         stores: ConfigStores<A, T, Y, K>,
         index: I,
         sessions: X,
@@ -295,15 +431,17 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
         I: SessionIndex + 'static,
         X: SessionStore + 'static,
     {
-        let redactor = Arc::clone(&self.parts.redactor);
-        let sink = Arc::clone(&self.parts.sink);
-        let clock = Arc::clone(&self.parts.clock);
-        let slot = Arc::clone(&self.parts.slot);
-        self.parts.config = Some(Box::new(move |id, engine| {
-            let env = crate::toolsets::ConfigEnv::new((*redactor).clone(), sink, clock, id);
-            let registration = config_registration(stores, index, sessions, slot, env);
-            registration(engine)
-        }));
+        self.with_parts(move |parts| {
+            let redactor = Arc::clone(&parts.redactor);
+            let sink = Arc::clone(&parts.sink);
+            let clock = Arc::clone(&parts.clock);
+            let slot = Arc::clone(&parts.slot);
+            parts.config = Some(Box::new(move |id, engine| {
+                let env = crate::toolsets::ConfigEnv::new((*redactor).clone(), sink, clock, id);
+                let registration = config_registration(stores, index, sessions, slot, env);
+                registration(engine)
+            }));
+        });
         self
     }
 
@@ -315,14 +453,16 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
     /// without a store, or without its role, the mount is refused when that module is in the table and not withdrawn
     /// ([`ToolsetsError::Unequipped`]). The `session` level needs no role: its scope is the session itself.
     #[must_use]
-    pub fn with_memory_store<M: MemoryStore + 'static>(mut self, level: MemoryLevel, store: Arc<M>) -> Self {
-        let sink = Arc::clone(&self.parts.sink);
-        let clock = Arc::clone(&self.parts.clock);
-        let mount = move |scopes, access| match access {
-            MemoryAccess::Read => memory_module_read_only(level, store, scopes, sink, clock),
-            MemoryAccess::ReadWrite => memory_module(level, store, scopes, sink, clock),
-        };
-        let _previous = self.parts.memory.insert(level, Box::new(mount));
+    pub fn with_memory_store<M: MemoryStore + 'static>(self, level: MemoryLevel, store: Arc<M>) -> Self {
+        self.with_parts(move |parts| {
+            let sink = Arc::clone(&parts.sink);
+            let clock = Arc::clone(&parts.clock);
+            let mount = move |scopes, access| match access {
+                MemoryAccess::Read => memory_module_read_only(level, store, scopes, sink, clock),
+                MemoryAccess::ReadWrite => memory_module(level, store, scopes, sink, clock),
+            };
+            let _previous = parts.memory.insert(level, Box::new(mount));
+        });
         self
     }
 
@@ -330,13 +470,53 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
     /// module the table mounts without equipment (`session`, `todo`) is withdrawn the same way. A name absent of the
     /// table of the mounted nature is a no-op. Chainable and cumulative (`agent-sessions/session#DEC-2`).
     #[must_use]
-    pub fn without_module(mut self, name: &str) -> Self {
-        let _added = self.parts.withdrawn.insert(name.to_owned());
+    pub fn without_module(self, name: &str) -> Self {
+        let name = name.to_owned();
+        self.with_parts(|parts| {
+            let _added = parts.withdrawn.insert(name);
+        });
+        self
+    }
+
+    /// Equips the façade for delegation (`sebt3/lymaille#32`): the event hub, the watcher set and the timer source,
+    /// each shared — the host keeps its own handles to add and withdraw watchers and timers. Chainable, optional:
+    /// without it the façade touches none of the three and behaves as before #32.
+    ///
+    /// The façade attaches the timer source to the hub itself, once, on the first mount or tick that uses them: the
+    /// host that gives `with_events` does not call [`EventHub::attach_timers`] (`agent-sessions/delegation#FR-10`).
+    #[must_use]
+    pub fn with_events(
+        mut self,
+        hub: Arc<EventHub>,
+        watchers: Arc<WatcherSet>,
+        timers: Arc<TimerSource>,
+    ) -> Self {
+        self.common.events = Some(Events {
+            hub,
+            watchers,
+            timers,
+        });
+        self
+    }
+
+    /// Equips the MCP pump of `tick` (`sebt3/lymaille#32`): the shared connectors of the MCP clients the host mounts.
+    /// Every [`SessionHost::tick`] drains them without waiting by [`McpConnector::try_next_notification`] and notifies
+    /// each of their events to the hub under the `mcp` source, at the instant of the tick. Generic because
+    /// [`McpConnector`] is not dyn-compatible; chainable, and only useful with [`SessionHost::with_events`].
+    #[must_use]
+    pub fn with_mcp_pump<M: McpConnector + 'static>(mut self, connectors: Vec<Arc<M>>) -> Self {
+        self.common.pump = connectors
+            .into_iter()
+            .map(|connector| -> McpPoller { Box::new(move || connector.try_next_notification()) })
+            .collect();
         self
     }
 
     /// Mounts the session on the state the host built by [`SessionState::new`]: the runner is then ready for
-    /// [`TurnRunner::run_turn`].
+    /// [`TurnRunner::run_turn`]. The façade is borrowed and survives the mount (`sebt3/lymaille#32`): it goes on
+    /// answering [`SessionHost::tick`] and [`SessionHost::restore_delegation`] between the turns of that runner.
+    /// When the façade is equipped by [`SessionHost::with_events`], the mount harvests the watchers and the timers
+    /// into the state it gives the runner, so the end-of-turn save carries them.
     ///
     /// # Errors
     ///
@@ -347,112 +527,255 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
     /// when the context does not satisfy the requirements of the selected toolsets — role gaps, and context type gaps
     /// when the lookup gate was given. In both cases nothing is mounted nor registered. The other mount failures come
     /// back in the [`ToolsetsError`] variant of the failing brick. A toolset that fails its assembly is set aside and
-    /// does not fail the mount (a [`EventKind::ToolsetOmitted`] is emitted for it).
-    pub fn runner(self, state: SessionState) -> Result<TurnRunner<P, C, S>, ToolsetsError> {
-        self.mount(state, Scratchpad::new)
+    /// does not fail the mount (a [`EventKind::ToolsetOmitted`] is emitted for it). A façade that already mounted
+    /// answers [`ToolsetsError::InvalidToolset`]: it consumes its mountable parts in the runner it gives.
+    pub fn runner(&self, state: SessionState) -> Result<TurnRunner<P, C, S>, ToolsetsError> {
+        let mountable = self.take_mountable()?;
+        mount(mountable, &self.common, state, Scratchpad::new)
     }
 
     /// Mounts the session on a state restored by [`crate::restore_session`]: the same runner as [`SessionHost::runner`],
     /// opened on the restored state, and the re-rendered [`SegmentContext`] — the runner opens the `Restore` segment
     /// when that context differs from the last saved one (`agent-sessions/session#FR-11`). The pad of the restored
     /// session is not reusable: its engine lacks the registrations of the façade, so the façade restores the state of
-    /// the pad on its own engine.
+    /// the pad on its own engine. Like [`SessionHost::runner`], the façade is borrowed and harvests the delegation
+    /// collections into the state when equipped by [`SessionHost::with_events`].
     ///
     /// # Errors
     ///
     /// Same failures as [`SessionHost::runner`].
-    pub fn restore_runner(self, restored: RestoredSession) -> Result<TurnRunner<P, C, S>, ToolsetsError> {
+    pub fn restore_runner(&self, restored: RestoredSession) -> Result<TurnRunner<P, C, S>, ToolsetsError> {
         let (state, _pad, _notices) = restored.into_parts();
         let variables = state.variables().clone();
         let functions = state.functions().clone();
-        self.mount(state, move |engine| {
+        let mountable = self.take_mountable()?;
+        mount(mountable, &self.common, state, move |engine| {
             Scratchpad::restore(engine, &variables, &functions).into_pad()
         })
     }
 
-    /// The whole mount: equipment, selection, resolution, compatibility, assembly, engine, prompt, tools and runner.
-    /// Nothing is mounted nor registered when any step fails; the omissions of the assembly are emitted, not failures.
-    fn mount(
-        self,
-        state: SessionState,
-        make_pad: impl FnOnce(Arc<ScratchpadEngine>) -> Scratchpad,
-    ) -> Result<TurnRunner<P, C, S>, ToolsetsError> {
-        let Self { mut parts, strategy } = self;
-        let missing = unequipped(&parts, &state);
-        if !missing.is_empty() {
-            return Err(ToolsetsError::Unequipped { modules: missing });
+    /// Advances the delegation of the session, synchronously, at the instant `now`
+    /// (`agent-sessions/delegation#FR-8`, `FR-10`, `FR-12`, `sebt3/lymaille#32`). In order: the limiter given by
+    /// [`SessionHost::with_delegate`], the timers ([`TimerSource::tick`]), the MCP pump; then every event of
+    /// [`EventHub::poll`] is evaluated by the equipped [`WatcherSet`]: an
+    /// [`crate::WatcherAction::Inject`] notification is sent to the inbox the façade installs in every runner it
+    /// mounts, a [`crate::WatcherAction::LaunchTurn`] demand and a failed predicate are reported in the
+    /// [`TickReport`]. The façade launches no turn itself. Without
+    /// [`SessionHost::with_events`], no step runs and the report is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DelegationError::Poisoned`](crate::delegation::DelegationError::Poisoned) when an internal lock is
+    /// poisoned.
+    pub fn tick(&self, now: Timestamp) -> DelegationResult<TickReport> {
+        let Some(events) = &self.common.events else {
+            return Ok(TickReport::default());
+        };
+        if let Some(limiter) = &self.common.limiter {
+            limiter.tick();
         }
-        let limits = sandbox_limits(&parts.definition);
-        let selected = select(&parts);
-        let resolved = parts.context.resolve(defaults(&selected))?;
-        check(&parts, &selected)?;
-        let assembled = assemble(&selected, &parts.capabilities, &resolved, &limits);
-        let omitted = omissions(assembled.failures());
-        let presented = presented_toolsets(&selected, assembled.presentation());
-        let session_meta = presented_meta(&parts.meta, &presented);
-        let prompt = render_prompt(parts.definition.prompt(), &resolved, &session_meta)?;
-        let (engine, edits) = build_engine(
-            &mut parts,
-            assembled.into_presentation(),
-            &resolved,
-            &state,
-            &limits,
-        )?;
-        let context = SegmentContext::new(
-            prompt,
-            vec![rhai_pad_definition(), skill_definition()],
-            ModelSnapshot::new(parts.profile.model().to_owned(), parts.profile.replay()),
-        );
-        let config = turn_config(&mut parts, &limits);
-        let builtin = builtin_rhai_pad_skill(&limits)?;
-        #[cfg(feature = "embedder")]
-        let skill_index = parts.skill_index.take();
-        let (sink, clock, id) = (
-            Arc::clone(&parts.sink),
-            Arc::clone(&parts.clock),
-            state.id().clone(),
-        );
-        let Parts {
-            store,
-            provider,
-            profile,
-            redactor,
-            ..
-        } = parts;
-        let pad = make_pad(Arc::clone(&engine));
-        #[cfg_attr(
-            not(feature = "embedder"),
-            expect(
-                unused_mut,
-                reason = "the semantic index is only applied to the tool under the embedder feature"
-            )
-        )]
-        let mut tool = SkillTool::new(
-            presented_skills(&presented),
-            builtin,
-            resolved,
-            session_meta,
-            limits.render_cap_chars(),
-            Arc::clone(&redactor),
-        )?;
-        #[cfg(feature = "embedder")]
-        if let Some(index) = skill_index {
-            tool = tool.with_semantic_index(index);
+        attach_once(events, &self.common.attached)?;
+        events.timers.tick(now)?;
+        for poller in &self.common.pump {
+            while let Some(notification) = poller() {
+                let params = self.common.redactor.redact_json(notification.params());
+                events.hub.notify("mcp", notification.method(), params, now)?;
+            }
         }
-        let mut runner = TurnRunner::new(provider, strategy, profile, context, pad, store, state, config);
-        let _registered =
-            runner
-                .with_native_tool(Arc::new(tool))
-                .map_err(|error| ToolsetsError::InvalidToolset {
-                    name: "skill".to_owned(),
-                    reason: "the runner refused the skill tool",
-                    detail: error.to_string(),
-                })?;
-        if let Some(cell) = edits {
-            let _wired = runner.with_session_edits(cell);
+        let mut launches = Vec::new();
+        let mut failures = Vec::new();
+        for event in events.hub.poll()? {
+            let triggered = events.watchers.evaluate(&event);
+            for notification in triggered.notifications() {
+                self.common.inbox.send(notification.text());
+            }
+            launches.extend(
+                triggered
+                    .launches()
+                    .iter()
+                    .map(|(watcher, text)| TurnLaunch::new(watcher.clone(), text.clone())),
+            );
+            failures.extend(triggered.failures().iter().cloned());
         }
-        emit_omissions(&sink, &clock, &id, &omitted);
-        Ok(runner)
+        Ok(TickReport::new(launches, failures))
+    }
+
+    /// Loads the delegation collections persisted with a restored session (`sebt3/lymaille#32`): all or nothing on
+    /// both collections. The `watchers` of the state are first validated without touching the live set
+    /// ([`WatcherSet::from_values`]), then the timers are replaced by its `timers` ([`TimerSource::restore_values`],
+    /// which fires the missed deadlines at `now`), and only then the watcher set is replaced
+    /// ([`WatcherSet::restore_from`]). An absent content reads as an empty collection. Without
+    /// [`SessionHost::with_events`], does nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DelegationError::InvalidWatcher`](crate::delegation::DelegationError::InvalidWatcher) for a
+    /// malformed watcher or a predicate that does not compile, and
+    /// [`DelegationError::InvalidTimer`](crate::delegation::DelegationError::InvalidTimer) for a malformed timer: the
+    /// collections are then what they were.
+    /// [`DelegationError::Poisoned`](crate::delegation::DelegationError::Poisoned) when an internal lock is poisoned.
+    pub fn restore_delegation(&self, state: &SessionState, now: Timestamp) -> DelegationResult<()> {
+        let Some(events) = &self.common.events else {
+            return Ok(());
+        };
+        // Validate the watchers before touching either collection, so that a refusal leaves both as they were.
+        let _validated = WatcherSet::from_values(state.watchers())?;
+        events.timers.restore_values(state.timers(), now)?;
+        events.watchers.restore_from(state.watchers())?;
+        Ok(())
+    }
+}
+
+/// Builds the limiter of the `delegate` module and mounts the module over the registry into `parts`, answering the
+/// limiter the facade keeps for its ticks (`./delegation/run.sdd`, `sebt3/lymaille#32`). `None` on a definition that
+/// is not a main agent, which mounts no delegate module.
+fn mount_delegate<P, S, L>(
+    parts: &mut Parts<P, S>,
+    registry: Arc<RunRegistry<L>>,
+) -> Option<Arc<InferenceLimiter>>
+where
+    L: SubagentLauncher,
+{
+    let main = MainAgent::from_definition(&parts.definition)?;
+    let limiter = Arc::new(InferenceLimiter::new(
+        parts.profile.concurrency(),
+        Arc::new(LocalCounter::new()),
+    ));
+    let redactor = Arc::clone(&parts.redactor);
+    let held = Arc::clone(&limiter);
+    parts.delegate = Some(Box::new(move |cancel| {
+        delegate_module(main, registry, limiter, cancel, redactor)
+    }));
+    Some(held)
+}
+
+/// Attaches the timer source of the equipped hub once per façade, before its collections are used
+/// (`agent-sessions/delegation#FR-10`).
+fn attach_once(events: &Events, attached: &AtomicBool) -> DelegationResult<()> {
+    if attached.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    events.hub.attach_timers(Arc::clone(&events.timers))?;
+    attached.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// The whole mount: equipment, selection, resolution, compatibility, assembly, engine, prompt, tools and runner.
+/// Nothing is mounted nor registered when any step fails; the omissions of the assembly are emitted, not failures.
+/// When the façade is equipped for delegation, the state is harvested from the watcher set and the timer source, the
+/// timer source is attached to the hub once, and the façade's inbox is installed in the runner
+/// (`sebt3/lymaille#32`).
+fn mount<P: InferenceProvider, C: CompactionStrategy, S: SessionStore>(
+    mountable: Mountable<P, C, S>,
+    common: &Common,
+    mut state: SessionState,
+    make_pad: impl FnOnce(Arc<ScratchpadEngine>) -> Scratchpad,
+) -> Result<TurnRunner<P, C, S>, ToolsetsError> {
+    let Mountable { mut parts, strategy } = mountable;
+    let missing = unequipped(&parts, &state);
+    if !missing.is_empty() {
+        return Err(ToolsetsError::Unequipped { modules: missing });
+    }
+    harvest_into(common, &mut state);
+    let limits = sandbox_limits(&parts.definition);
+    let selected = select(&parts);
+    let resolved = parts.context.resolve(defaults(&selected))?;
+    check(&parts, &selected)?;
+    let assembled = assemble(&selected, &parts.capabilities, &resolved, &limits);
+    let omitted = omissions(assembled.failures());
+    let presented = presented_toolsets(&selected, assembled.presentation());
+    let session_meta = presented_meta(&parts.meta, &presented);
+    let prompt = render_prompt(parts.definition.prompt(), &resolved, &session_meta)?;
+    let (engine, edits) = build_engine(
+        &mut parts,
+        assembled.into_presentation(),
+        &resolved,
+        &state,
+        &limits,
+    )?;
+    let context = SegmentContext::new(
+        prompt,
+        vec![rhai_pad_definition(), skill_definition()],
+        ModelSnapshot::new(parts.profile.model().to_owned(), parts.profile.replay()),
+    );
+    let config = turn_config(&mut parts, &limits);
+    let builtin = builtin_rhai_pad_skill(&limits)?;
+    #[cfg(feature = "embedder")]
+    let skill_index = parts.skill_index.take();
+    let (sink, clock, id) = (
+        Arc::clone(&parts.sink),
+        Arc::clone(&parts.clock),
+        state.id().clone(),
+    );
+    let Parts {
+        store,
+        provider,
+        profile,
+        redactor,
+        ..
+    } = parts;
+    let pad = make_pad(Arc::clone(&engine));
+    #[cfg_attr(
+        not(feature = "embedder"),
+        expect(
+            unused_mut,
+            reason = "the semantic index is only applied to the tool under the embedder feature"
+        )
+    )]
+    let mut tool = SkillTool::new(
+        presented_skills(&presented),
+        builtin,
+        resolved,
+        session_meta,
+        limits.render_cap_chars(),
+        Arc::clone(&redactor),
+    )?;
+    #[cfg(feature = "embedder")]
+    if let Some(index) = skill_index {
+        tool = tool.with_semantic_index(index);
+    }
+    let mut runner = TurnRunner::new(provider, strategy, profile, context, pad, store, state, config);
+    let _registered =
+        runner
+            .with_native_tool(Arc::new(tool))
+            .map_err(|error| ToolsetsError::InvalidToolset {
+                name: "skill".to_owned(),
+                reason: "the runner refused the skill tool",
+                detail: error.to_string(),
+            })?;
+    if let Some(cell) = edits {
+        let _wired = runner.with_session_edits(cell);
+    }
+    seat_in_runner(&mut runner, common)?;
+    emit_omissions(&sink, &clock, &id, &omitted);
+    Ok(runner)
+}
+
+/// Installs the facade's inbox in the mounted runner and attaches its timer source once
+/// (`sebt3/lymaille#32`).
+fn seat_in_runner<P, C, S>(runner: &mut TurnRunner<P, C, S>, common: &Common) -> Result<(), ToolsetsError>
+where
+    P: InferenceProvider,
+    C: CompactionStrategy,
+    S: SessionStore,
+{
+    let _installed = runner.with_inbox(common.inbox.clone());
+    let Some(events) = &common.events else {
+        return Ok(());
+    };
+    attach_once(events, &common.attached).map_err(|error| ToolsetsError::InvalidToolset {
+        name: "timer".to_owned(),
+        reason: "the timer source could not be attached to the event hub",
+        detail: error.to_string(),
+    })
+}
+
+/// Seats the delegation state into `state`: the watcher set and the timer source harvest themselves into it
+/// (`sebt3/lymaille#32`).
+fn harvest_into(common: &Common, state: &mut SessionState) {
+    if let Some(events) = &common.events {
+        state.set_watchers(events.watchers.to_values());
+        state.set_timers(events.timers.to_values());
     }
 }
 
@@ -835,6 +1158,7 @@ fn build_engine<P, S>(
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
 
     use serde_json::{Value, json};
     use vynil_core::Semver;
@@ -847,10 +1171,13 @@ mod tests {
     use crate::context::DefaultStrategy;
     use crate::delegation::{
         DelegationError, DelegationResult, EventHub, LaunchRequest, ResultCollector, RunRegistry,
-        SubagentLauncher, SubagentOutcome,
+        SubagentLauncher, SubagentOutcome, Timer, TimerSource, Watcher, WatcherAction, WatcherSet,
     };
     use crate::host::SessionHost;
-    use crate::modules::{InMemoryMemoryStore, Memory, MemoryLevel, MemoryScope, MemoryStore as _};
+    use crate::modules::{
+        InMemoryMemoryStore, McpNotification, Memory, MemoryLevel, MemoryScope, MemoryStore as _,
+        ScriptedConnector,
+    };
     use crate::runtime::{RHAI_PAD_TOOL, restore_session};
     use crate::scratchpad::{Capabilities, Presentation, ScratchpadEngine, ScratchpadLimits};
     use crate::session::{
@@ -2201,6 +2528,539 @@ mod tests {
         assert!(
             listing.contains("deploy") && !listing.contains("other"),
             "the listing names the skills of the first toolset only: {listing}"
+        );
+    }
+
+    // --- Scenario: la façade récolte les watchers et les minuteurs au montage ---------------------------------------
+
+    /// The text of every user message of the runner's history, in order.
+    fn user_texts(runner: &crate::TurnRunner<Arc<ScriptedProvider>, Strategy, SharedStore>) -> Vec<String> {
+        runner
+            .state()
+            .history()
+            .messages()
+            .iter()
+            .filter_map(|message| match message {
+                Message::User { content, .. } => Some(content.clone()),
+                Message::System { .. }
+                | Message::Assistant { .. }
+                | Message::ToolResult { .. }
+                | Message::Boundary { .. }
+                | Message::Discarded { .. } => None,
+            })
+            .collect()
+    }
+
+    /// The plain engine the restore tests give to `restore_session`: the façade re-registers its own bricks on mount.
+    fn plain_engine() -> Arc<ScratchpadEngine> {
+        Arc::new(
+            ScratchpadEngine::builder(ScratchpadLimits::new(), Presentation::new())
+                .build()
+                .expect("a plain engine builds"),
+        )
+    }
+
+    /// A façade equipped by `with_events` mounts a runner whose end-of-turn save carries the watcher `repondeur` under
+    /// `watchers` and the periodic timer `battement` under `timers`, with no touch of the state by the host.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mount_harvests_the_watchers_and_the_timers_into_the_saved_state() {
+        let rig = rig(
+            AgentKind::Work,
+            "t-harvest",
+            vec![deploy_toolset()],
+            context_with("prod", &["deploy"]),
+            vec![say("done")],
+        );
+        let watchers = Arc::new(WatcherSet::new());
+        watchers
+            .add(
+                Watcher::new(
+                    "repondeur",
+                    "workspace",
+                    "true",
+                    WatcherAction::Inject("une reponse est attendue".to_owned()),
+                )
+                .expect("the watcher is valid"),
+            )
+            .expect("the set is fresh");
+        let timers = Arc::new(TimerSource::new());
+        timers
+            .add(
+                Timer::periodic(
+                    "battement",
+                    Duration::from_millis(500),
+                    Timestamp::from_millis(500),
+                )
+                .expect("the period is at least a millisecond"),
+            )
+            .expect("the source is fresh");
+        let host = rig.host.with_events(
+            Arc::new(EventHub::new()),
+            Arc::clone(&watchers),
+            Arc::clone(&timers),
+        );
+        let mut runner = host
+            .runner(state_for("t-harvest", AgentKind::Work, None))
+            .expect("the mount succeeds");
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.response(), "done", "the simulated turn reaches its end");
+        let saved = rig
+            .store
+            .load(&SessionId::new("t-harvest").expect("a session identifier"))
+            .await
+            .expect("the store answers")
+            .expect("the turn saved the state");
+        assert_eq!(
+            saved.watchers(),
+            watchers.to_values(),
+            "the saved state carries the watcher, given by the mount harvest"
+        );
+        assert_eq!(
+            saved.timers(),
+            timers.to_values(),
+            "the saved state carries the timer, given by the mount harvest"
+        );
+    }
+
+    // --- Scenario: la reprise remet les watchers et les minuteurs en selle -------------------------------------------
+
+    /// A restored session whose persisted watcher observes the timer source and whose deadline fell at `t1`: the missed
+    /// deadline fires once, the predicate is evaluated, and the Inject notification reaches the next turn through the
+    /// inbox of the runner mounted by the façade.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restore_reseats_the_watcher_and_the_missed_deadline() {
+        let t1 = Timestamp::from_millis(1000);
+        let rig = rig(
+            AgentKind::Work,
+            "t-resume",
+            vec![deploy_toolset()],
+            context_with("prod", &["deploy"]),
+            vec![say("second")],
+        );
+        let mut state = state_for("t-resume", AgentKind::Work, None);
+        state.set_watchers(vec![json!({
+            "id": "repondeur",
+            "source": "timer",
+            "predicate": "event.data.id == \"reveil\"",
+            "action": {"kind": "inject", "text": "au tour suivant"}
+        })]);
+        state.set_timers(vec![
+            serde_json::to_value(Timer::deadline("reveil", t1)).expect("a deadline timer serializes"),
+        ]);
+        rig.store.save(&state).await.expect("the session state saves");
+        let provenance = Provenance::new(
+            state.agent().fingerprint().to_owned(),
+            state.toolset_versions().clone(),
+        );
+        let restored = restore_session(&rig.store, state.id(), plain_engine(), &provenance)
+            .await
+            .expect("the session restores");
+        let host = rig.host.with_events(
+            Arc::new(EventHub::new()),
+            Arc::new(WatcherSet::new()),
+            Arc::new(TimerSource::new()),
+        );
+        host.restore_delegation(restored.state(), t1)
+            .expect("the persisted watcher and timer are valid");
+        let report = host.tick(Timestamp::from_millis(1001)).expect("the tick runs");
+        assert!(
+            report.launches().is_empty() && report.failures().is_empty(),
+            "an Inject watcher reports no launch and no failure"
+        );
+        let mut runner = host
+            .restore_runner(restored)
+            .expect("the restored session mounts");
+        let output = run(&mut runner, "next").await;
+        assert_eq!(output.response(), "second", "the turn after the restore runs");
+        let users = user_texts(&runner);
+        assert!(
+            users
+                .iter()
+                .any(|text| text.contains("repondeur") && text.contains("au tour suivant")),
+            "the missed deadline was fired, the predicate accepted, and the notification reaches the next turn: {users:?}"
+        );
+    }
+
+    // --- Scenario: une demande de tour est remontée sans lancer de tour ----------------------------------------------
+
+    /// A façade equipped with a deadline timer at `t1` and a watcher whose action is a turn launch with the text
+    /// "Point": the tick after the deadline reports the launch of the watcher `repondeur`, and no turn is launched.
+    #[test]
+    fn a_launch_turn_request_is_reported_without_launching_a_turn() {
+        let rig = rig(
+            AgentKind::Work,
+            "t-launch",
+            vec![deploy_toolset()],
+            context_with("prod", &["deploy"]),
+            Vec::new(),
+        );
+        let provider = Arc::clone(&rig.provider);
+        let sink = Arc::clone(&rig.sink);
+        let t1 = Timestamp::from_millis(1000);
+        let watchers = Arc::new(WatcherSet::new());
+        watchers
+            .add(
+                Watcher::new(
+                    "repondeur",
+                    "timer",
+                    "event.data.id == \"echeance\"",
+                    WatcherAction::LaunchTurn("Point".to_owned()),
+                )
+                .expect("the watcher is valid"),
+            )
+            .expect("the set is fresh");
+        let timers = Arc::new(TimerSource::new());
+        timers
+            .add(Timer::deadline("echeance", t1))
+            .expect("the source is fresh");
+        let host = rig.host.with_events(
+            Arc::new(EventHub::new()),
+            Arc::clone(&watchers),
+            Arc::clone(&timers),
+        );
+        let report = host.tick(Timestamp::from_millis(1001)).expect("the tick runs");
+        assert_eq!(
+            report.launches().len(),
+            1,
+            "the accepted LaunchTurn watcher is reported once"
+        );
+        let launch = report.launches().first().expect("the launch request");
+        assert_eq!(launch.watcher(), "repondeur", "the report names the watcher");
+        assert_eq!(launch.text(), "Point", "the report carries the fixed text");
+        assert!(
+            report.failures().is_empty(),
+            "the predicate compiled and answered"
+        );
+        assert!(
+            provider.requests().is_empty(),
+            "the tick launched no turn: the provider saw no request"
+        );
+        assert!(
+            sink.events()
+                .iter()
+                .all(|event| !matches!(event.kind, EventKind::TurnStarted { .. })),
+            "no TurnStarted event: the facade launched no turn"
+        );
+    }
+
+    // --- Scenario: une façade sans with_events reste la façade d'avant ------------------------------------------------
+
+    /// An unequipped façade mounts as before #32 — the state it hands the runner carries no watchers nor timers — its
+    /// `tick` reports nothing, and its `restore_delegation` does nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_facade_without_events_is_the_facade_of_before() {
+        let first = rig(
+            AgentKind::Work,
+            "t-plain",
+            vec![deploy_toolset()],
+            context_with("prod", &["deploy"]),
+            vec![say("one")],
+        );
+        let mut runner = first
+            .host
+            .runner(state_for("t-plain", AgentKind::Work, None))
+            .expect("the mount succeeds");
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.response(), "one", "the mount is the one of before #32");
+        assert!(
+            runner.state().watchers().is_empty() && runner.state().timers().is_empty(),
+            "nothing is harvested without with_events"
+        );
+        let report = first
+            .host
+            .tick(Timestamp::from_millis(1001))
+            .expect("a tick without equipment never fails");
+        assert!(
+            report.launches().is_empty() && report.failures().is_empty(),
+            "the report of an unequipped facade is empty"
+        );
+        first
+            .host
+            .restore_delegation(runner.state(), Timestamp::from_millis(1001))
+            .expect("restore_delegation does nothing without equipment");
+
+        let saved = runner.state().clone();
+        let provenance = Provenance::new(
+            saved.agent().fingerprint().to_owned(),
+            saved.toolset_versions().clone(),
+        );
+        let restored = restore_session(&first.store, saved.id(), plain_engine(), &provenance)
+            .await
+            .expect("the session restores");
+        let second = rig(
+            AgentKind::Work,
+            "t-plain",
+            vec![deploy_toolset()],
+            context_with("prod", &["deploy"]),
+            vec![say("two")],
+        );
+        let mut restored_runner = second.host.restore_runner(restored).expect("the restore mounts");
+        let restored_output = run(&mut restored_runner, "go").await;
+        assert_eq!(
+            restored_output.response(),
+            "two",
+            "restore_runner mounts as before #32"
+        );
+    }
+
+    // --- Scenario: un contenu de reprise invalide est refusé ----------------------------------------------------------
+
+    /// A state whose persisted watchers carry an uncompilable predicate: `restore_delegation` refuses it with
+    /// `InvalidWatcher` and the façade's watcher set stays what it was.
+    #[test]
+    fn restore_delegation_refuses_an_uncompilable_watchers_content() {
+        let rig = rig(
+            AgentKind::Work,
+            "t-badreplay",
+            vec![deploy_toolset()],
+            context_with("prod", &["deploy"]),
+            Vec::new(),
+        );
+        let watchers = Arc::new(WatcherSet::new());
+        watchers
+            .add(
+                Watcher::new("vrai", "mcp", "true", WatcherAction::Inject("t".to_owned()))
+                    .expect("the watcher is valid"),
+            )
+            .expect("the set is fresh");
+        let before = watchers.to_values();
+        let host = rig.host.with_events(
+            Arc::new(EventHub::new()),
+            Arc::clone(&watchers),
+            Arc::new(TimerSource::new()),
+        );
+        let mut state = state_for("t-badreplay", AgentKind::Work, None);
+        state.set_watchers(vec![json!({
+            "id": "bad",
+            "source": "mcp",
+            "predicate": "let x = ;",
+            "action": {"kind": "inject", "text": "t"}
+        })]);
+        let error = host
+            .restore_delegation(&state, Timestamp::from_millis(1))
+            .expect_err("an uncompilable predicate must be refused");
+        assert!(
+            matches!(error, DelegationError::InvalidWatcher { .. }),
+            "the refusal is InvalidWatcher, got {error}"
+        );
+        assert_eq!(
+            watchers.to_values(),
+            before,
+            "the watcher set of the facade is unchanged"
+        );
+    }
+
+    // --- Scenario: la pompe MCP alimente le concentrateur pendant tick -------------------------------------------------
+
+    /// A façade equipped with an `McpConnector` holding one scripted notification and a watcher subscribed to the
+    /// `mcp` source: the tick, synchronous, hands the notification to the hub and the watcher fires.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_mcp_pump_feeds_the_hub_during_tick() {
+        let rig = rig(
+            AgentKind::Work,
+            "t-pump",
+            vec![deploy_toolset()],
+            context_with("prod", &["deploy"]),
+            vec![say("done")],
+        );
+        let connector = Arc::new(
+            ScriptedConnector::new(Vec::new()).with_notification(McpNotification::new(
+                "srv",
+                "notifications/tools/list_changed",
+                json!({"server": "srv"}),
+            )),
+        );
+        let watchers = Arc::new(WatcherSet::new());
+        watchers
+            .add(
+                Watcher::new(
+                    "repondeur",
+                    "mcp",
+                    r#"event.name == "notifications/tools/list_changed""#,
+                    WatcherAction::Inject("un outil a bouge".to_owned()),
+                )
+                .expect("the watcher is valid"),
+            )
+            .expect("the set is fresh");
+        let host = rig
+            .host
+            .with_events(
+                Arc::new(EventHub::new()),
+                Arc::clone(&watchers),
+                Arc::new(TimerSource::new()),
+            )
+            .with_mcp_pump(vec![connector]);
+        let mut runner = host
+            .runner(state_for("t-pump", AgentKind::Work, None))
+            .expect("the mount succeeds");
+        let report = host
+            .tick(Timestamp::from_millis(10))
+            .expect("the pump drains without any waiting");
+        assert!(
+            report.failures().is_empty(),
+            "the watcher predicate answered, it is not a failure"
+        );
+        assert_eq!(report.launches().len(), 0, "an Inject watcher reports no launch");
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.response(), "done");
+        let users = user_texts(&runner);
+        assert!(
+            users
+                .iter()
+                .any(|text| text.contains("repondeur") && text.contains("un outil a bouge")),
+            "the scripted notification reached the hub and fired the watcher during the tick: {users:?}"
+        );
+    }
+
+    // --- Clause Returns amendee: un second montage sur la meme facade est refuse --------------------------------------
+
+    /// The mount consumes the bricks that do not clone: a second `runner` on a façade that already mounted one is
+    /// refused with an `InvalidToolset` naming the « session host ».
+    #[test]
+    fn a_second_mount_on_the_same_facade_is_refused() {
+        let rig = rig(
+            AgentKind::Work,
+            "t-twomount",
+            vec![deploy_toolset()],
+            context_with("prod", &["deploy"]),
+            Vec::new(),
+        );
+        let host = rig.host.with_events(
+            Arc::new(EventHub::new()),
+            Arc::new(WatcherSet::new()),
+            Arc::new(TimerSource::new()),
+        );
+        let _runner = host
+            .runner(state_for("t-twomount", AgentKind::Work, None))
+            .expect("the first mount succeeds");
+        let error = host
+            .runner(state_for("t-twomount-two", AgentKind::Work, None))
+            .expect_err("one facade mounts one runner");
+        let shown = error.to_string();
+        assert!(
+            matches!(error, ToolsetsError::InvalidToolset { name, .. } if name == "session host"),
+            "the refusal names the session host, got {shown}"
+        );
+    }
+
+    // --- Scenario: un contenu de reprise invalide est refuse, tout ou rien sur les deux collections ------------------
+
+    /// A state whose persisted watchers are valid but whose timers hold a malformed value: `restore_delegation`
+    /// refuses it with `InvalidTimer`, and the façade's watcher set stays what it was, as do its timers.
+    #[test]
+    fn restore_delegation_refuses_a_malformed_timer_without_touching_the_watchers() {
+        let rig = rig(
+            AgentKind::Work,
+            "t-timerreplay",
+            vec![deploy_toolset()],
+            context_with("prod", &["deploy"]),
+            Vec::new(),
+        );
+        let watchers = Arc::new(WatcherSet::new());
+        watchers
+            .add(
+                Watcher::new("vrai", "mcp", "true", WatcherAction::Inject("t".to_owned()))
+                    .expect("the watcher is valid"),
+            )
+            .expect("the set is fresh");
+        let timers = Arc::new(TimerSource::new());
+        let before = watchers.to_values();
+        let host = rig.host.with_events(
+            Arc::new(EventHub::new()),
+            Arc::clone(&watchers),
+            Arc::clone(&timers),
+        );
+        let mut state = state_for("t-timerreplay", AgentKind::Work, None);
+        state.set_watchers(vec![json!({
+            "id": "repondeur",
+            "source": "mcp",
+            "predicate": "true",
+            "action": {"kind": "inject", "text": "t"}
+        })]);
+        state.set_timers(vec![json!({"id": "casse"})]);
+        let error = host
+            .restore_delegation(&state, Timestamp::from_millis(1))
+            .expect_err("a malformed timer must be refused");
+        assert!(
+            matches!(error, DelegationError::InvalidTimer { .. }),
+            "the refusal is InvalidTimer, got {error}"
+        );
+        assert_eq!(
+            watchers.to_values(),
+            before,
+            "the watcher set of the facade is unchanged"
+        );
+        assert!(timers.to_values().is_empty(), "the timers are unchanged too");
+    }
+
+    // --- Clause Accepts de with_mcp_pump: les parametres JSON passent au Redactor avant notify ------------------------
+
+    /// The pump hands the notification params to the façade's `Redactor` before the hub sees them: a watcher that
+    /// accepts everything on the `mcp` source only fires when the event data no longer carries the secret, so the
+    /// Inject reaches the next turn. Under the mutant "notify without `redact_json`" the predicate sees the raw
+    /// params, rejects the event, and nothing is injected.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_mcp_pump_masks_the_notification_params_before_the_hub() {
+        const SECRET: &str = "jeton-tres-secret-42";
+        let mut rig = rig(
+            AgentKind::Work,
+            "t-pumpredact",
+            vec![deploy_toolset()],
+            context_with("prod", &["deploy"]),
+            vec![say("done")],
+        );
+        let mut redactor = Redactor::new();
+        redactor
+            .add_secret(SECRET)
+            .expect("a long enough secret is accepted");
+        rig.host.common.redactor = Arc::new(redactor);
+        let connector = Arc::new(
+            ScriptedConnector::new(Vec::new()).with_notification(McpNotification::new(
+                "srv",
+                "notifications/session/update",
+                json!({"summary": "bilan de fin de run", "token": SECRET}),
+            )),
+        );
+        let watchers = Arc::new(WatcherSet::new());
+        let predicate =
+            format!("event.data.summary == \"bilan de fin de run\" && event.data.token != \"{SECRET}\"");
+        watchers
+            .add(
+                Watcher::new(
+                    "guet",
+                    "mcp",
+                    &predicate,
+                    WatcherAction::Inject("le jeton etait masque".to_owned()),
+                )
+                .expect("the watcher is valid"),
+            )
+            .expect("the set is fresh");
+        let host = rig
+            .host
+            .with_events(
+                Arc::new(EventHub::new()),
+                Arc::clone(&watchers),
+                Arc::new(TimerSource::new()),
+            )
+            .with_mcp_pump(vec![connector]);
+        let mut runner = host
+            .runner(state_for("t-pumpredact", AgentKind::Work, None))
+            .expect("the mount succeeds");
+        let report = host
+            .tick(Timestamp::from_millis(10))
+            .expect("the pump drains without any waiting");
+        assert!(
+            report.failures().is_empty(),
+            "the watcher predicate answered on the event data, it is not a failure"
+        );
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.response(), "done");
+        let users = user_texts(&runner);
+        assert!(
+            users
+                .iter()
+                .any(|text| text.contains("guet") && text.contains("le jeton etait masque")),
+            "the event that entered the hub carried params no longer holding the secret: {users:?}"
         );
     }
 }

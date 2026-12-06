@@ -398,6 +398,12 @@ impl<A: McpAuth> McpConnector for RmcpConnector<A> {
     async fn next_notification(&self) -> Option<McpNotification> {
         self.notifications.lock().await.recv().await
     }
+
+    // Takes what the bounded channel already holds, without waiting: the same rules of content and of the 256-deep
+    // overflow as above. A channel that is empty, closed, or held by a concurrent reader gives `None` at once.
+    fn try_next_notification(&self) -> Option<McpNotification> {
+        self.notifications.try_lock().ok()?.try_recv().ok()
+    }
 }
 
 #[cfg(test)]
@@ -418,8 +424,8 @@ mod tests {
     use rmcp::transport::Transport;
 
     use super::{
-        McpAuth, McpClientConfig, McpConnector as _, McpError, McpHeaders, McpLister as _, NotificationRelay,
-        RmcpConnector,
+        McpAuth, McpClientConfig, McpConnector as _, McpError, McpHeaders, McpLister as _, McpNotification,
+        NotificationRelay, RmcpConnector,
     };
 
     /// Number of notifications the flooding fake server sends: more than the capacity of the queue (256).
@@ -1291,6 +1297,55 @@ mod tests {
             second.params(),
             &Value::Null,
             "a notification without params gives null"
+        );
+    }
+
+    impl RmcpConnector<StaticAuth> {
+        /// Takes the next notification without waiting, retrying between cooperative schedulings until the stream of
+        /// the fake server has delivered one to the channel.
+        async fn try_next_until_some(&self) -> Option<McpNotification> {
+            let mut notification = self.try_next_notification();
+            while notification.is_none() {
+                tokio::task::yield_now().await;
+                notification = self.try_next_notification();
+            }
+            notification
+        }
+    }
+
+    // Scenario (mcp_client.sdd #6): drain synchrone du canal de notifications
+    #[tokio::test]
+    async fn try_next_notification_drains_the_channel_without_waiting() {
+        let server = FakeServer::start(Mode::Notify).await;
+        let connector = connector_for(&server);
+        let _tools = connector.list_tools().await.expect("the server lists its tools");
+        let first = timeout(Duration::from_secs(5), connector.try_next_until_some())
+            .await
+            .expect("a notification arrives in time")
+            .expect("the connector delivers the notification");
+        assert_eq!(
+            first.server(),
+            "fake",
+            "the server name is the one of the handshake"
+        );
+        assert_eq!(first.method(), "notifications/message", "the method is kept");
+        assert_eq!(
+            first.params(),
+            &json!({"level": "info", "data": "disk almost full"}),
+            "the params are the server's"
+        );
+        let second = timeout(Duration::from_secs(5), connector.try_next_until_some())
+            .await
+            .expect("the second notification arrives in time")
+            .expect("the connector delivers the second notification");
+        assert_eq!(
+            second.method(),
+            "notifications/tools/list_changed",
+            "the second notification of the stream is kept"
+        );
+        assert!(
+            connector.try_next_notification().is_none(),
+            "an emptied channel gives none without waiting"
         );
     }
 

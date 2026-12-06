@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -438,6 +438,44 @@ impl TimerSource {
     /// Returns [`DelegationError::Poisoned`] when the lock is poisoned.
     pub fn timers(&self) -> DelegationResult<Vec<Timer>> {
         Ok(self.lock()?.timers.clone())
+    }
+
+    /// The persisted form of the timers: one JSON value per timer, in insertion order, in the serialized form of
+    /// [`Timer`] (`id`, `schedule`).
+    ///
+    /// Infallible: a poisoned lock is stepped over with [`PoisonError::into_inner`], like
+    /// [`WatcherSet::to_values`](super::WatcherSet::to_values) — the content is a sound list of timers, so a panic
+    /// elsewhere must not hide it (`sources.sdd`, `sebt3/lymaille#32`).
+    #[must_use]
+    pub fn to_values(&self) -> Vec<serde_json::Value> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .timers
+            .iter()
+            // Serialization of a timer cannot fail: its fields are strings and plain integers.
+            .map(|timer| serde_json::to_value(timer).unwrap_or_default())
+            .collect()
+    }
+
+    /// Replaces the timers with the persisted `values`, the form rendered by [`TimerSource::to_values`], then fires,
+    /// at `now`, the ones whose trigger has passed. Same all-or-nothing semantics as [`TimerSource::restore`]: a
+    /// refused value costs nothing, the current timers are kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DelegationError::InvalidTimer`] when a value is malformed or carries an empty or repeated
+    /// identifier, and [`DelegationError::Poisoned`] when the lock is poisoned.
+    pub fn restore_values(&self, values: &[serde_json::Value], now: Timestamp) -> DelegationResult<()> {
+        let mut timers: Vec<Timer> = Vec::with_capacity(values.len());
+        for value in values {
+            let timer =
+                serde_json::from_value(value.clone()).map_err(|_error| DelegationError::InvalidTimer {
+                    id: String::new(),
+                    reason: "persisted timer is malformed",
+                })?;
+            timers.push(timer);
+        }
+        self.restore(timers, now)
     }
 }
 
@@ -1252,6 +1290,92 @@ mod tests {
             hub.poll().expect("the hub polls"),
             vec![converted],
             "the hub gives back the converted event once"
+        );
+    }
+
+    // Scenario: valeurs des minuteurs pour la session
+    #[test]
+    fn timer_values_round_trip_through_json_fires_nothing() {
+        let source = TimerSource::new();
+        source
+            .add(Timer::deadline("daily", at(2000)))
+            .expect("the deadline is accepted");
+        source
+            .add(Timer::periodic("heartbeat", Duration::from_millis(1000), at(2000)).expect("valid period"))
+            .expect("the periodic timer is accepted");
+        let original = source.timers().expect("timers are readable");
+        assert_eq!(
+            original.len(),
+            2,
+            "both timers are held, so the round trip is not vacuous"
+        );
+
+        let values = source.to_values();
+        let expected: Vec<serde_json::Value> = original
+            .iter()
+            .map(|timer| serde_json::to_value(timer).expect("a timer serializes"))
+            .collect();
+        assert_eq!(
+            values, expected,
+            "to_values gives the serialized form of the timers (`id`, `schedule`), in insertion order"
+        );
+
+        let text = serde_json::to_string(&values).expect("the values are writable as JSON text");
+        let crossed: Vec<serde_json::Value> = serde_json::from_str(&text).expect("the JSON text reads back");
+
+        let restored = TimerSource::new();
+        restored
+            .restore_values(&crossed, at(1000))
+            .expect("the same values restore at the same hour");
+        assert!(
+            restored.drain().expect("drain succeeds").is_empty(),
+            "restoring not-yet-due timers at the same hour produces no event"
+        );
+        assert_eq!(
+            restored.timers().expect("timers are readable"),
+            original,
+            "the timers read back equal the original ones, in insertion order"
+        );
+    }
+
+    // Scenario: restore_values refuse sans perte
+    #[test]
+    fn restore_values_refuses_without_loss() {
+        let source = TimerSource::new();
+        source
+            .add(Timer::deadline("daily", at(2000)))
+            .expect("the deadline is accepted");
+        let before = source.timers().expect("timers are readable");
+
+        let malformed = vec![json!({"schedule": {"kind": "deadline", "due": 3000}})];
+        let malformed_error = source
+            .restore_values(&malformed, at(1000))
+            .expect_err("a value without an `id` is malformed and must refuse the restore");
+        assert!(
+            matches!(malformed_error, DelegationError::InvalidTimer { .. }),
+            "a malformed value is an InvalidTimer, got `{malformed_error}`"
+        );
+        assert_eq!(
+            source.timers().expect("timers are readable"),
+            before,
+            "the refused restore keeps `daily` as the only timer"
+        );
+
+        let duplicated = vec![
+            serde_json::to_value(Timer::deadline("dup", at(3000))).expect("a timer serializes"),
+            serde_json::to_value(Timer::deadline("dup", at(4000))).expect("a timer serializes"),
+        ];
+        let duplicated_error = source
+            .restore_values(&duplicated, at(1000))
+            .expect_err("a duplicate identifier must refuse the restore");
+        assert!(
+            matches!(duplicated_error, DelegationError::InvalidTimer { .. }),
+            "a duplicate identifier is an InvalidTimer, got `{duplicated_error}`"
+        );
+        assert_eq!(
+            source.timers().expect("timers are readable"),
+            before,
+            "the refused duplicate keeps `daily` as the only timer"
         );
     }
 }

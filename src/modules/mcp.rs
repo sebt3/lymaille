@@ -149,6 +149,14 @@ pub trait McpConnector: McpLister {
     fn next_notification(&self) -> impl Future<Output = Option<McpNotification>> + Send {
         std::future::ready(None)
     }
+
+    /// Takes the next notification the server sent on its own, without waiting: `None` when none is pending, the oldest
+    /// one otherwise. Never blocks and never fails. It drains the same source as [`Self::next_notification`]; the
+    /// default body returns `None` at once, so a connector that does not support notifications compiles unchanged
+    /// (`sebt3/lymaille#32`).
+    fn try_next_notification(&self) -> Option<McpNotification> {
+        None
+    }
 }
 
 /// Scripted connector for tests: a fake server with the tools it exposes, the results of its tools, and programmed
@@ -323,6 +331,11 @@ impl McpConnector for ScriptedConnector {
     // The scripted notifications come in the order they were programmed; none is left once the script is exhausted.
     fn next_notification(&self) -> impl Future<Output = Option<McpNotification>> + Send {
         std::future::ready(self.lock().notifications.pop_front())
+    }
+
+    // The synchronous drain pulls from the same FIFO queue as `next_notification`.
+    fn try_next_notification(&self) -> Option<McpNotification> {
+        self.lock().notifications.pop_front()
     }
 }
 
@@ -577,6 +590,53 @@ mod tests {
         );
     }
 
+    // Scenario: les notifications scriptées se drainent sans attente
+    #[test]
+    fn scripted_notifications_drain_without_waiting() {
+        let connector = two_tools()
+            .with_notification(McpNotification::new(
+                "grafana",
+                "notifications/tools/list_changed",
+                json!(null),
+            ))
+            .with_notification(McpNotification::new(
+                "grafana",
+                "notifications/message",
+                json!({"level": "info"}),
+            ));
+        let first = connector
+            .try_next_notification()
+            .expect("the first scripted notification is taken without waiting");
+        assert_eq!(
+            first.method(),
+            "notifications/tools/list_changed",
+            "the oldest scripted notification comes first"
+        );
+        let second = connector
+            .try_next_notification()
+            .expect("the second scripted notification is taken without waiting");
+        assert_eq!(
+            second.method(),
+            "notifications/message",
+            "the order of the script is kept"
+        );
+        assert!(
+            connector.try_next_notification().is_none(),
+            "an exhausted script gives nothing more"
+        );
+        // next_notification draws from the same FIFO queue: nothing is left to deliver. The future is polled
+        // without any async runtime, the queue being drained it resolves at once.
+        let mut future = std::pin::pin!(connector.next_notification());
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            matches!(
+                Future::poll(future.as_mut(), &mut context),
+                std::task::Poll::Ready(None)
+            ),
+            "the async read finds the same drained queue"
+        );
+    }
+
     /// A connector that only implements the required methods.
     struct Silent;
 
@@ -602,6 +662,10 @@ mod tests {
 
     #[tokio::test]
     async fn connector_without_notifications_compiles_unchanged_and_delivers_none() {
+        assert!(
+            Silent.try_next_notification().is_none(),
+            "the default synchronous body delivers no notification"
+        );
         assert!(
             Silent.next_notification().await.is_none(),
             "the default body delivers no notification"

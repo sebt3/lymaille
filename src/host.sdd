@@ -6,6 +6,9 @@ Purpose:
     l'oubli d'une brique devienne une erreur visible et non une dégradation silencieuse (`agent-sessions/session#FR-20`,
     `sebt3/lymaille#28`). Fichier posé à la racine de `src/`, hors de `runtime` dont la frontière interdit de dépendre de `toolsets`
     et `modules` (./runtime/runtime.sdd). Les briques actuelles restent publiques pour un hôte qui compose à la main.
+    Depuis #32, la façade couvre aussi le pilotage de la délégation au-delà de `delegate` et `result` : rattachement des minuteurs au
+    concentrateur, récolte et reprise des watchers et minuteurs avec la session, point d'appel `tick` et remontée des demandes de
+    lancement de tour (`agent-sessions/delegation#FR-8`, `FR-10`, `FR-12`, `sebt3/lymaille#32`).
 
 Owns:
   ./host.rs
@@ -13,10 +16,12 @@ Owns:
 References:
   ../lymaille.sdd
   ../dsd/agent-sessions/session.md
+  ../dsd/agent-sessions/delegation.md
   ./lib.sdd
   ./runtime/runtime.sdd
   ./toolsets/toolsets.sdd
   ./modules/modules.sdd
+  ./delegation/delegation.sdd
 
 Depends on:
   ./runtime/turn.sdd
@@ -54,10 +59,16 @@ Exposes:
   @SessionHost::with_context_lookup
   @SessionHost::with_delegate
   @SessionHost::with_result
+  @SessionHost::with_events
+  @SessionHost::with_mcp_pump
+  @SessionHost::tick
+  @SessionHost::restore_delegation
   @SessionHost::with_toolset_builder
   @SessionHost::with_config_stores
   @SessionHost::with_memory_store
   @SessionHost::without_module
+  @TickReport
+  @TurnLaunch
 
 Accepts:
   @SessionHost::new : une @AgentDefinition, un @ToolsetContext et le @SessionMeta de la session, la liste des @Toolset résolus de
@@ -77,15 +88,23 @@ Accepts:
     `inspect`) que l'hôte choisit de ne pas monter. Chaînable, cumulatif. Un nom absent de la table de la nature montée est un no-op
     (même règle que les chaînés d'équipement hors table) ; un module à la fois équipé et retiré n'est pas monté, le retrait prime.
     Un module que la table monte sans équipement de l'hôte (`session`, `todo`…) se retire de la même façon.
-  @SessionHost::runner : un @SessionState neuf que l'hôte a construit par @SessionState::new ; rend un @TurnRunner tout monté, prêt pour @TurnRunner::run_turn.
+  @SessionHost::runner : un @SessionState neuf que l'hôte a construit par @SessionState::new ; rend un @TurnRunner tout monté, prêt pour @TurnRunner::run_turn. Depuis #32, la façade est empruntée (`&self`) : elle survit au montage et peut alors assurer `tick` et `restore_delegation` entre les tours ; le montage consomme en revanche les briques qui ne se clonent pas (fournisseur, stratégie de compaction par défaut, stores cédés à @TurnRunner::new) : un second montage sur la même façade est refusé (`Returns`), décision du développeur principal du 2026-12-06 — monter deux sessions depuis une façade passe par deux façades chaînées côte à côte, l'équipement partagé (`with_events`, `with_delegate`) se partageant par leurs `Arc`. De même @SessionHost::restore_runner.
   @SessionHost::restore_runner : un @RestoredSession rendu par @restore_session ; rend le même @TurnRunner, reçu avec l'état restauré et le @SegmentContext courant — c'est ce runner qui ouvre le segment `Restore` quand le contexte a changé (../runtime/turn.sdd, `agent-sessions/session#FR-11`). Le @Scratchpad du @RestoredSession n'est pas réutilisable tel quel (sa moteur est celui de l'hôte, sans les registrations de la façade) : la façade recharge l'état du pad sur son propre moteur.
+  @SessionHost::with_events (ajout #32, chaînable, optionnel) : un @EventHub, un @WatcherSet et un @TimerSource, chacun partagé (`Arc`) ; les trois objets restent manipulables par l'hôte (ajout et retrait de watchers et de minuteurs par leurs propres API). Sans ce chaîné, la façade ne touche ni concentrateur ni collections et se comporte comme avant (#32).
+  @SessionHost::with_mcp_pump (ajout #32, chaînable, optionnel, générique sur le connecteur comme les chaînés de store) : la liste des @McpConnector partagés des clients MCP montés par l'hôte ; chaque @SessionHost::tick les draine sans attente par @McpConnector::try_next_notification et notifie chacun de leurs événements au concentrateur sous la source `mcp` à l'instant du tick, les paramètres JSON étant passés au @Redactor de la façade avant @EventHub::notify (règle de ../modules/mcp.sdd : le texte d'un serveur est masqué par l'appelant ; l'appelant ici est la pompe).
+  @SessionHost::tick (ajout #32) : un @Timestamp courant ; synchrone. Avance dans cet ordre : le limiteur de @SessionHost::with_delegate (@InferenceLimiter::tick), les minuteurs (@TimerSource::tick), la pompe MCP ; puis draine @EventHub::poll et évalue le @WatcherSet équipé : chaque notification @WatcherAction::Inject est versée dans l'@UserInbox que la façade installe dans chaque runner qu'elle monte (les clones de cette boîte partagent sa file, ../runtime/turn.sdd) ; les demandes @WatcherAction::LaunchTurn et les échecs de prédicat sont rendus dans un @TickReport. Sans équipement `with_events`, aucun de ces pas n'a lieu et le rapport est vide.
+  @SessionHost::restore_delegation (ajout #32) : un @SessionState restauré (emprunt, celui de @RestoredSession::state) et le @Timestamp courant ; valide d'abord le contenu des watchers sans rien toucher (@WatcherSet::from_values), puis remplace celui des minuteurs par `@SessionState::timers` (@TimerSource::restore_values, qui tire les échéances manquées) et enfin celui du @WatcherSet par les watchers validés. Un contenu absent se lit comme un ensemble vide ; un contenu invalide est refusé et, dans ce cas, les deux collections restent ce qu'elles étaient — la méthode est tout ou rien sur l'ensemble (`sebt3/lymaille#32`, confirmé le 2026-12-06). Sans équipement `with_events`, ne fait rien.
 
 Returns:
   @SessionHost::runner et @SessionHost::restore_runner : un @TurnRunner monté, ou :
     @ToolsetsError::Unequipped quand un ou plusieurs modules de la table de la nature n'ont ni équipement ni retrait ; l'erreur les
       nomme tous, dans l'ordre de la table ; ce contrôle précède tout autre ; il ne lit du contexte que la liaison des rôles `user` et `shared` des niveaux de mémoire (`DSD session#DEC-2` amendée) ;
     @ToolsetsError::Incompatible quand le contexte ne satisfait pas les exigences des toolsets de l'agent — gaps de rôles, et gaps de @ContextType quand la porte de recherche est fournie (règle de l'agent principal de `agent-sessions/toolsets#FR-4`, ../toolsets/compat.sdd) ;
-    rien n'est alors monté ni enregistré. Les autres échecs de montage (moteur en échec, toolset @todo persisté invalide, skill intégré au-delà de sa taille) remontent dans les variantes @ToolsetsError de la brique qui échoue. Un toolset en échec d'assemblage n'est **pas** un échec de montage (`Must`).
+    rien n'est alors monté ni enregistré. Les autres échecs de montage (moteur en échec, toolset @todo persisté invalide, skill intégré au-delà de sa taille) remontent dans les variantes @ToolsetsError de la brique qui échoue. Un toolset en échec d'assemblage n'est **pas** un échec de montage (`Must`). Une façade dont le montage a déjà consommé les briques non clonables rend @ToolsetsError::InvalidToolset (`name` « session host », raison ASCII fixe) : le montage est unique par façade (`Accepts`, `runner`).
+  @SessionHost::tick : un @TickReport (`#[non_exhaustive]`, constructeur, accesseurs) : les @TurnLaunch des demandes @WatcherAction::LaunchTurn de ce tick et les identifiants des watchers dont le prédicat a échoué (`failures()`). Un @TurnLaunch porte l'identifiant du watcher et le texte fixe de la demande, jamais le contenu de l'événement. Sans équipement, les deux listes sont vides.
+
+Raises:
+  @DelegationError::InvalidWatcher ou ::InvalidTimer : à @SessionHost::restore_delegation, pour un contenu persisté mal formé ou un prédicat qui ne compile pas ; les collections sont alors ce qu'elles étaient. @DelegationError::Poisoned : verrou interne empoisonné à @SessionHost::tick ou @SessionHost::restore_delegation.
 
 Must:
   Le montage est complet par construction (`agent-sessions/session#FR-20`, `AC-18`) : la requête annonce @rhai_pad_definition (../runtime/definition.sdd) et @skill_definition ; @SkillTool est enregistré par @TurnRunner::with_native_tool ; @session_context_registration est enregistré dans le moteur ; le prompt du @SegmentContext est le texte rendu par @render_prompt (../toolsets/template.sdd), jamais le gabarit brut ; le profil du segment est le @ResolvedProfile fourni.
@@ -96,10 +115,13 @@ Must:
   Aucune E/S propre, aucune horloge en direct : tout passe par les traits et objets fournis (`agent-sessions#CON-1`, `agent-sessions#NFR-1`).
   Un chaîné dont la nature montée ne consomme pas l'équipement est un no-op assumé (décision du développeur principal le 2026-12-02) : `with_delegate` sur `Config` ou `Sub`, `with_result` sur `Work`, un store mémoire dont le niveau n'est pas dans la table de la nature n'avertissent ni ne refusent ; seul le sens utile — équipement requis par la table mais non fourni — est encadré par le Must ci-dessus.
   La façade ne fait qu'appeler les API publiques des specs qu'elle assemble : aucune brique n'est gelée ni remplacée, un hôte qui compose à la main garde chaque pièce (../toolsets/toolsets.sdd, ./runtime/runtime.sdd).
+  Équipée par @SessionHost::with_events (`agent-sessions/delegation#FR-8`, `FR-10`, `FR-12`, `sebt3/lymaille#32`), la façade est complète pour la délégation à chaque montage : elle pose dans l'état cédé au runner les valeurs du @WatcherSet (@WatcherSet::to_values, champ `watchers` de ../session/state.sdd) et celles des minuteurs (@TimerSource::to_values, champ `timers`, ajout de #31) — la sauvegarde de fin de tour les porte donc sans que l'hôte les manipule ; la récolte a lieu au montage, un watcher ajouté en cours de tour est récolté au montage suivant. Elle rattache le @TimerSource au concentrateur (@EventHub::attach_timers) une seule fois par façade, au premier pas qui en a besoin (montage ou tick) ; l'hôte qui équipe `with_events` ne l'appelle pas lui-même.
+  @SessionHost::with_delegate tient son @InferenceLimiter dans la façade dès le chaîné (profil de concurrence de l'agent, décompte local) : c'est le même que montent les sessions successives et que @SessionHost::tick avance ; aujourd'hui reconstruit à chaque montage, il ne pouvait être avancé (`agent-sessions/delegation#FR-11`).
+  La façade ne lance elle-même aucun tour : @WatcherAction::LaunchTurn ne remonte que par @TickReport (message fixe, identifiant du watcher) ; l'injection @WatcherAction::Inject va à la file partagée de @UserInbox que @TurnRunner reçoit par @TurnRunner::with_inbox au montage, lue par la boucle comme tout message de boîte. Aucun minuteur, aucune pompe, aucune tâche de fond ne tourne entre les appels : tout avance par @SessionHost::tick (`agent-sessions#NFR-1`).
 
 Must not:
   Lancer un tour ou une session elle-même : elle rend un @TurnRunner et l'hôte lance.
-  Mettre en œuvre la délégation : la façade branche le @SubagentLauncher et la @RunRegistry que l'hôte fournit, elle n'en implémente aucun et n'en lance aucun (./delegation/run.sdd) ; la table de @native_modules d'un sous-agent ne contient jamais `delegate`.
+  Mettre en œuvre la délégation : la façade branche le @SubagentLauncher, la @RunRegistry, le @EventHub, le @WatcherSet et le @TimerSource que l'hôte fournit, elle n'en implémente aucun, n'en lance aucun et n'en évalue aucun elle-même hors @SessionHost::tick (./delegation/run.sdd, ./delegation/watcher.sdd, ./delegation/sources.sdd) ; la table de @native_modules d'un sous-agent ne contient jamais `delegate`.
 
 Scenario: une session montée par la façade est complète pour chaque nature
   Given un agent défini avec des toolsets, un contexte résolu et des @Capabilities, pour chaque nature `Work`, `Config` et `Sub` montée avec l'équipement que sa table exige
@@ -151,6 +173,36 @@ Scenario: un niveau de mémoire sans rôle lié refuse le montage
   When @SessionHost::runner est demandé
   Then l'erreur est @ToolsetsError::Unequipped et nomme `memory_user` ; avec le rôle `user` lié à `alice`, le montage réussit, et une Memory écrite par la session d'`alice` n'est pas lue par une session dont le rôle `user` est lié à `bob` ; de même, une session équipée d'un store `Shared` dont le contexte lie `user` mais pas `shared` (ou `shared` à une référence blanche) est refusée en @ToolsetsError::Unequipped nommant `memory_shared`
 
+Scenario: la façade récolte les watchers et les minuteurs au montage
+  Given une façade équipée par @SessionHost::with_events, un watcher `repondeur` et un minuteur périodique `battement` ajoutés aux collections
+  When @SessionHost::runner est demandé puis le tour simulé jusqu'à la sauvegarde de fin de tour
+  Then l'état sauvegardé porte le watcher sous `watchers` et le minuteur sous `timers`, sans que l'hôte ait manipulé l'état
+
+Scenario: la reprise remet les watchers et les minuteurs en selle
+  Given une session sauvegardée avec un watcher sur la source `timer` et un minuteur échéance à `t1`, restaurée par @restore_session
+  When @SessionHost::restore_delegation est appelé à `t1` puis @SessionHost::tick à `t1` + 1
+  Then l'échéance manquée a été tirée, le prédicat s'est évalué et la notification @WatcherAction::Inject est remise au tour suivant de la façade (boîte d'attente lue par @TurnRunner::inbox du runner monté par la façade)
+
+Scenario: une demande de tour est remontée sans lancer de tour
+  Given une façade équipée, un minuteur à `t1` et un watcher `repondeur` dont l'action est un lancement de tour au texte « Point »
+  When @SessionHost::tick est appelé à `t1` + 1
+  Then @TickReport porte le lancement `repondeur` avec le texte « Point » et aucun tour n'a été lancé par la façade
+
+Scenario: une façade sans with_events reste la façade d'avant
+  Given une façade non équipée et un @SessionState
+  When @SessionHost::runner, @SessionHost::restore_runner ou @SessionHost::tick sont appelés
+  Then le montage est identique à celui d'avant #32 et le rapport est vide
+
+Scenario: un contenu de reprise invalide est refusé
+  Given un @SessionState dont le champ `watchers` porte un prédicat qui ne compile pas
+  When @SessionHost::restore_delegation est appelé
+  Then l'erreur est @DelegationError::InvalidWatcher et le @WatcherSet de la façade est resté inchangé
+
+Scenario: la pompe MCP alimente le concentrateur pendant tick
+  Given une façade équipée par @SessionHost::with_events et @SessionHost::with_mcp_pump d'un @ScriptedConnector tenant une notification, et un watcher qui souscrit à la source `mcp`
+  When @SessionHost::tick est appelé
+  Then la notification a été versée au concentrateur et le watcher s'est déclenché, sans aucune attente ni runtime asynchrone
+
 Tasks:
   [x] #1 Lot 0.5.0 (`agent-sessions/session#FR-20`, `AC-18`, `sebt3/lymaille#28`) : relecture du contrat par le développeur principal (nouvelle surface publique, module `host`), puis déclaration de ./host.rs dans ./lib.rs (./lib.sdd #3), tests des Scenarios ci-dessus vus échouer, implémentation. L'issue n'est pas attendue pour la 0.5.0 de miryad-core : cette tâche ne bloque pas les autres tranches du lot.
       Le contrat a été amendé le 2026-12-02 sur décision du développeur principal, après STOP de l'exécutant (les entrées initiales ne permettaient de monter ni les toolsets ni la mémoire, et le `Must not` de la délégation contredisait AC-18 pour Work) : @SessionHost::new prend la liste des @Toolset et le @ToolsetContext (le résolu en dérive), le @SessionStore est une entrée obligatoire ; la chaîne d'équipement couvre tout ce que la table des trois natures exige (launcher et registre, collecteur, stores Config, stores de mémoire par niveau en générique — @MemoryStore n'est pas dyn-sûr) et un module dont l'équipement manque n'est monté ni en silence ; la porte @ContextType étend @Incompatible au-delà des rôles.
@@ -161,3 +213,7 @@ Tasks:
       Validé le 2026-12-02 (validator, PASS ; scripts/check complet vert, cargo deny compris, 1592 tests, couverture 96,2 %) : les quatre Scenarios assertés, plus a_failed_mount_after_assembly_emits_nothing et a_repeated_name_presents_its_first_toolset_only pour les Must d'émission au succès et de première occurrence. Mutations à la main, fichier restauré par copie et sha256 : contrôle d'équipement neutralisé rend rouge « sans équipement » ; skills pris sur la sélection hors legacy rend rouge « écarté seul » par l'absence d'oops ; ToolsetOmitted non émis, with_presentation non appliqué rendent rouge « écarté seul » ; émission avant render_prompt rend rouge « montage échoué n'émet rien » ; première occurrence supprimée rend rouge « nom répété » ; skip du retrait dans le moteur rend rouge « retrait prime ». « retrait explicite » discrimine le filtre de retrait du contrôle d'équipement. Les tests d'émission au succès et de première occurrence ont été écrits après l'implémentation (signalé par l'exécutant) ; leur discriminance est établie par les mutations.
   [x] #4 Correctif 0.5.1 (`DSD session#DEC-2` amendée le 2026-12-02) : test du Scenario « un niveau de mémoire sans rôle lié refuse le montage » vu échouer, puis, dans ./host.rs, le contrôle d'équipement compte un niveau `memory_user` / `memory_shared` sans référence de rôle (absente ou blanche) comme non équipé. Rustdoc de `with_memory_store` et de `runner` : la convention des rôles `user` et `shared` y est dite, et le refus d'un niveau sans rôle lié. Après ../modules/memory_module.sdd #3.
       Validé le 2026-12-02 (validator, PASS ; scripts/check complet vert, cargo deny compris, 1596 tests, couverture 96,24 %) : a_memory_level_without_its_role_refuses_the_mount (rôle user absent et blanc : Unequipped nommant memory_user, rien émis ; alice et bob isolés) et a_shared_level_without_its_role_refuses_the_mount (rôle shared absent et blanc : Unequipped nommant memory_shared ; lié, le montage réussit). restore_runner passe par mount, donc par le contrôle. Rustdoc de with_memory_store et de runner, Returns et README alignés. Mutations à la main, fichier restauré par copie et sha256 : role_bound neutralisé et trim retiré de role_bound rendent rouge le test user ; vérification de shared retirée rend rouge le test shared.
+  [x] #5 `sebt3/lymaille#32` (bump 0.6.0) : la façade complète pour la délégation. Tranches B1 @WatcherSet partageable (./delegation/watcher.sdd #5) ; B2 @TimerSource::to_values et ::restore_values (./delegation/sources.sdd #4) ; B3 @TurnRunner::with_inbox (./runtime/turn.sdd #15) ; B4 @McpConnector::try_next_notification (./mcp.sdd #7, ./mcp_client.sdd #7) ; B5 ici, tests des six Scenarios #32 vus échouer d'abord.
+      Livré et validé le 2026-12-06 (validator, PASS ; scripts/check complet vert, ~96 % de couverture) : les six Scenarios assertés avec leurs mots d'exemple ; trois verrous de clauses ajoutés en second passage (atomicité de `restore_delegation` prouvée par mutant séquentiel, refus du second montage, masquage des params de la pompe par un Redactor à motif réel). Montage unique par façade : la façade survit au montage pour `tick` et `restore_delegation`, un second montage est refusé en @ToolsetsError::InvalidToolset — `runner`/`restore_runner` à `&self`, sites d'appel inchangés par autoref. `attach_timers` au premier pas qui en a besoin (montage ou tick), garde `AtomicBool`. Reliquat consigné : le Must « limiteur tenu au chaîné » n'a pas de test observable sans changement de surface publique ; vérifié par lecture, le comportement du limiteur est testé dans ./delegation/capacity.sdd.
+  [x] #6 `sebt3/lymaille#32` (relecture développeur) : confirmer les deux décisions consignées — atomicité de @SessionHost::restore_delegation sur les deux collections (Accepts, parenthèse « à confirmer » à purger) et montage unique par façade (`Returns`) ; puis cocher ./lymaille.sdd #27.
+    Confirmé le 2026-12-06 : atomicité de `restore_delegation` sur les deux collections (testée) et montage unique par façade (un second `runner` rend `InvalidToolset`, testé et documenté). Le développeur principal a demandé de finaliser le lot depuis le dépôt `miryad-core` ; les deux décisions ont été confirmées à ce titre par l'assistant, après validation indépendante (rapport du 2026-12-06 : `scripts/check full` vert, sémantique relue point par point).

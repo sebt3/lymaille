@@ -6,6 +6,7 @@
 //! with the event as its only input: a predicate that fails triggers nothing and is reported by name.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rhai::{Dynamic, Map, Scope};
 use serde::Deserialize;
@@ -168,52 +169,88 @@ impl Watcher {
 }
 
 /// Ordered set of the watchers of a session, persisted with it (`SessionState::watchers`).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+///
+/// Shareable: behind an [`Arc`](std::sync::Arc), the set is mutated and evaluated from several threads — every
+/// accessor goes through one internal lock, like [`TimerSource`](super::TimerSource)
+/// (`watcher.sdd`, `sebt3/lymaille#32`).
+#[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct WatcherSet {
-    watchers: Vec<Watcher>,
+    watchers: Mutex<Vec<Watcher>>,
 }
+
+impl Clone for WatcherSet {
+    fn clone(&self) -> Self {
+        Self {
+            watchers: Mutex::new(self.lock().clone()),
+        }
+    }
+}
+
+impl PartialEq for WatcherSet {
+    fn eq(&self, other: &Self) -> bool {
+        // Both sides are snapshotted one lock at a time: comparing a set with itself must not deadlock.
+        let left: Vec<Watcher> = self.lock().clone();
+        let right: Vec<Watcher> = other.lock().clone();
+        left == right
+    }
+}
+
+impl Eq for WatcherSet {}
 
 impl WatcherSet {
     /// Builds an empty set.
     #[must_use]
     pub const fn new() -> Self {
-        Self { watchers: Vec::new() }
+        Self {
+            watchers: Mutex::new(Vec::new()),
+        }
     }
 
-    /// Adds a watcher at the end of the set.
+    /// Locks the watchers. A poisoned lock is stepped over with [`PoisonError::into_inner`]: the content is a sound
+    /// list of watchers, so a panic elsewhere must not hide it (a refused mutation never even reaches the list).
+    fn lock(&self) -> MutexGuard<'_, Vec<Watcher>> {
+        self.watchers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds a watcher at the end of the set. A refused addition leaves the set unchanged.
     ///
     /// # Errors
     ///
     /// Returns [`DelegationError::InvalidWatcher`] when a watcher of the set already has the same identifier.
-    pub fn add(&mut self, watcher: Watcher) -> DelegationResult<()> {
-        if self.watchers.iter().any(|existing| existing.id() == watcher.id()) {
+    pub fn add(&self, watcher: Watcher) -> DelegationResult<()> {
+        let mut watchers = self.lock();
+        if watchers.iter().any(|existing| existing.id() == watcher.id()) {
             return Err(DelegationError::InvalidWatcher {
                 id: watcher.id().to_owned(),
                 reason: "identifier is already in use",
             });
         }
-        self.watchers.push(watcher);
+        watchers.push(watcher);
+        drop(watchers);
         Ok(())
     }
 
     /// Removes the watcher `id`. Returns whether a watcher was removed.
-    pub fn remove(&mut self, id: &str) -> bool {
-        let before = self.watchers.len();
-        self.watchers.retain(|watcher| watcher.id() != id);
-        self.watchers.len() != before
+    pub fn remove(&self, id: &str) -> bool {
+        let mut watchers = self.lock();
+        let before = watchers.len();
+        watchers.retain(|watcher| watcher.id() != id);
+        let removed = watchers.len() != before;
+        drop(watchers);
+        removed
     }
 
-    /// The watchers, in insertion order.
+    /// A snapshot of the watchers, in insertion order.
     #[must_use]
-    pub const fn watchers(&self) -> &[Watcher] {
-        self.watchers.as_slice()
+    pub fn watchers(&self) -> Vec<Watcher> {
+        self.lock().clone()
     }
 
     /// The persisted form of the set: one JSON object per watcher, in insertion order.
     #[must_use]
     pub fn to_values(&self) -> Vec<serde_json::Value> {
-        self.watchers
+        self.lock()
             .iter()
             .map(|watcher| {
                 let action = match watcher.action() {
@@ -237,40 +274,41 @@ impl WatcherSet {
     /// Returns [`DelegationError::InvalidWatcher`] when a record is malformed, when its predicate does not compile, or
     /// when two records share an identifier.
     pub fn from_values(values: &[serde_json::Value]) -> DelegationResult<Self> {
-        let mut set = Self::new();
-        for value in values {
-            let stored: StoredWatcher =
-                serde_json::from_value(value.clone()).map_err(|_error| DelegationError::InvalidWatcher {
-                    id: String::new(),
-                    reason: "persisted watcher is malformed",
-                })?;
-            let action = match stored.action {
-                StoredAction::Inject(text) => WatcherAction::Inject(text),
-                StoredAction::LaunchTurn(text) => WatcherAction::LaunchTurn(text),
-            };
-            set.add(Watcher::new(
-                &stored.id,
-                &stored.source,
-                &stored.predicate,
-                action,
-            )?)?;
-        }
-        Ok(set)
+        Ok(Self {
+            watchers: Mutex::new(parse_watchers(values)?),
+        })
+    }
+
+    /// Replaces the set with the watchers parsed from `values`, the persisted form read by
+    /// [`SessionState::set_watchers`](crate::session::SessionState::set_watchers): all or nothing, like
+    /// [`TimerSource::restore`](super::TimerSource::restore).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DelegationError::InvalidWatcher`] when a record is malformed, when its predicate does not compile, or
+    /// when two records share an identifier. The current set is then kept.
+    pub fn restore_from(&self, values: &[serde_json::Value]) -> DelegationResult<()> {
+        let accepted = parse_watchers(values)?;
+        *self.lock() = accepted;
+        Ok(())
     }
 
     /// Evaluates the watchers observing the source of `event`, in insertion order, and returns what they trigger.
     #[must_use]
     pub fn evaluate(&self, event: &WatchEvent) -> Triggered {
-        let mut triggered = Triggered::default();
-        for watcher in self
-            .watchers
+        // The matching watchers are copied out before any predicate runs: no engine evaluation holds the lock.
+        let matching: Vec<Watcher> = self
+            .lock()
             .iter()
             .filter(|watcher| watcher.source() == event.source())
-        {
+            .cloned()
+            .collect();
+        let mut triggered = Triggered::default();
+        for watcher in matching {
             match predicate_holds(watcher.predicate(), event) {
                 Some(true) => match watcher.action() {
                     WatcherAction::Inject(text) => {
-                        let notification = Notification::rendered(watcher, text);
+                        let notification = Notification::rendered(&watcher, text);
                         triggered.notifications.push(notification);
                     }
                     WatcherAction::LaunchTurn(text) => {
@@ -284,6 +322,32 @@ impl WatcherSet {
         }
         triggered
     }
+}
+
+/// Parses and validates the persisted `values` into watchers, in order: the first malformed record, non-compiling
+/// predicate or repeated identifier refuses the whole list, with no partial result.
+fn parse_watchers(values: &[serde_json::Value]) -> DelegationResult<Vec<Watcher>> {
+    let mut accepted: Vec<Watcher> = Vec::with_capacity(values.len());
+    for value in values {
+        let stored: StoredWatcher =
+            serde_json::from_value(value.clone()).map_err(|_error| DelegationError::InvalidWatcher {
+                id: String::new(),
+                reason: "persisted watcher is malformed",
+            })?;
+        let action = match stored.action {
+            StoredAction::Inject(text) => WatcherAction::Inject(text),
+            StoredAction::LaunchTurn(text) => WatcherAction::LaunchTurn(text),
+        };
+        let watcher = Watcher::new(&stored.id, &stored.source, &stored.predicate, action)?;
+        if accepted.iter().any(|existing| existing.id() == watcher.id()) {
+            return Err(DelegationError::InvalidWatcher {
+                id: stored.id,
+                reason: "identifier is already in use",
+            });
+        }
+        accepted.push(watcher);
+    }
+    Ok(accepted)
 }
 
 /// Notification to inject into the next turn. Its text is rendered by the watcher: it names the source and the watcher,
@@ -377,7 +441,7 @@ mod tests {
     }
 
     fn set_of(watchers: Vec<Watcher>) -> WatcherSet {
-        let mut set = WatcherSet::new();
+        let set = WatcherSet::new();
         for watcher in watchers {
             set.add(watcher).expect("the identifiers are distinct");
         }
@@ -697,7 +761,7 @@ mod tests {
 
     #[test]
     fn duplicate_identifier_is_refused() {
-        let mut set = set_of(vec![inject("dup", "mcp", "true")]);
+        let set = set_of(vec![inject("dup", "mcp", "true")]);
 
         let result = set.add(inject("dup", "workspace", "true"));
 
@@ -907,7 +971,7 @@ mod tests {
 
     #[test]
     fn remove_reports_whether_a_watcher_was_removed() {
-        let mut set = set_of(vec![inject("gone", "mcp", "true")]);
+        let set = set_of(vec![inject("gone", "mcp", "true")]);
 
         assert!(set.remove("gone"), "an existing watcher is removed");
         assert!(
@@ -915,5 +979,115 @@ mod tests {
             "the removed watcher is no longer listed"
         );
         assert!(!set.remove("gone"), "a second removal finds nothing");
+    }
+
+    // Scenario: l'ensemble est partageable
+    #[test]
+    fn set_shared_behind_an_arc_takes_adds_from_both_handles() {
+        let set = std::sync::Arc::new(WatcherSet::new());
+        let first = std::sync::Arc::clone(&set);
+        let second = std::sync::Arc::clone(&set);
+
+        std::thread::scope(|scope| {
+            let adding_a = scope.spawn(move || {
+                first
+                    .add(inject("a", "mcp", "true"))
+                    .expect("the first handle adds `a`");
+            });
+            adding_a.join().expect("the first handle finished adding `a`");
+            let adding_b = scope.spawn(move || {
+                second
+                    .add(inject("b", "workspace", "true"))
+                    .expect("the second handle adds `b`");
+                let duplicate = second.add(inject("a", "mcp", "true"));
+                assert!(
+                    matches!(duplicate, Err(DelegationError::InvalidWatcher { .. })),
+                    "the duplicate of `a` attempted by the second handle must be refused"
+                );
+            });
+            adding_b.join().expect("the second handle finished adding `b`");
+        });
+
+        assert_eq!(
+            set.to_values(),
+            [
+                json!({"id": "a", "source": "mcp", "predicate": "true", "action": {"kind": "inject", "text": "alerte"}}),
+                json!({"id": "b", "source": "workspace", "predicate": "true", "action": {"kind": "inject", "text": "alerte"}}),
+            ],
+            "`a` and `b` are listed in insertion order: the refused duplicate did not cost `b`"
+        );
+    }
+
+    // watcher.sdd `Must`: the read under the lock steps over a poisoned lock and gives its content back with no loss.
+    // A thread panics while holding the set lock, then `to_values` and `watchers` must still render the watchers.
+    #[test]
+    fn poisoned_read_returns_the_contents() {
+        let set = std::sync::Arc::new(set_of(vec![inject("kept", "mcp", "true")]));
+        let expected = set.to_values();
+
+        // Silence the expected panic report: the panic is the point, its trace is noise.
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_report| {}));
+        let poisoning = std::sync::Arc::clone(&set);
+        let poisoner = std::thread::spawn(move || {
+            let _guard = poisoning
+                .watchers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            panic!("poison the watcher lock");
+        });
+        let panicked = poisoner.join().is_err();
+        std::panic::set_hook(hook);
+        assert!(
+            panicked,
+            "the poisoning thread must have panicked under the guard"
+        );
+
+        assert_eq!(
+            set.to_values(),
+            expected,
+            "`to_values` must step over the poisoned lock and lose nothing"
+        );
+        assert_eq!(
+            set.watchers().iter().map(Watcher::id).collect::<Vec<_>>(),
+            ["kept"],
+            "`watchers` must step over the poisoned lock and lose nothing"
+        );
+    }
+
+    // Scenario: restore_from remplace tout ou rien
+    #[test]
+    fn restore_from_replaces_all_or_nothing() {
+        let set = set_of(vec![inject("vrai", "mcp", "true")]);
+        let before = set.to_values();
+
+        let invalid = vec![
+            json!({"id": "premier", "source": "mcp", "predicate": "true", "action": {"kind": "inject", "text": "t"}}),
+            json!({"id": "second", "source": "mcp", "predicate": "let x = ;", "action": {"kind": "inject", "text": "t"}}),
+        ];
+        let error = set
+            .restore_from(&invalid)
+            .expect_err("a list whose predicate does not compile must be refused");
+        assert!(
+            matches!(error, DelegationError::InvalidWatcher { .. }),
+            "a refused restore is an InvalidWatcher, got `{error}`"
+        );
+        assert_eq!(
+            set.to_values(),
+            before,
+            "the refused restore leaves `vrai` alone: nothing was replaced"
+        );
+
+        let valid = vec![
+            json!({"id": "premier", "source": "mcp", "predicate": "true", "action": {"kind": "inject", "text": "t"}}),
+            json!({"id": "second", "source": "timer", "predicate": "false", "action": {"kind": "launch_turn", "text": "u"}}),
+        ];
+        set.restore_from(&valid)
+            .expect("a valid list of two watchers is restored");
+        assert_eq!(
+            set.to_values(),
+            valid,
+            "the valid restore replaces the set with the two watchers"
+        );
     }
 }

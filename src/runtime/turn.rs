@@ -690,6 +690,14 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         self.inbox.clone()
     }
 
+    /// Installs `inbox` in place of the box `new` creates, before any turn. Chainable, like
+    /// [`Self::with_session_edits`]. Clones of one box share its queue, so a host that keeps a handle can feed the
+    /// mounted runner without holding it; [`Self::inbox`] keeps handing back the box that is mounted.
+    pub fn with_inbox(&mut self, inbox: UserInbox) -> &mut Self {
+        self.inbox = inbox;
+        self
+    }
+
     /// Returns the current state of the session.
     #[must_use]
     pub const fn state(&self) -> &SessionState {
@@ -2174,6 +2182,58 @@ mod tests {
             requests.get(1).and_then(|request| request.messages().last()),
             Some(&Message::user("hello from the user")),
             "the next request carries the message after the result"
+        );
+    }
+
+    // Scenario: l'inbox posé par l'hôte est celui que la boucle lit
+    #[tokio::test]
+    async fn host_installed_inbox_is_the_one_the_loop_reads() {
+        let host_inbox = UserInbox::default();
+        host_inbox.send("hello from the host");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            run_script("c1", "1 + 1"),
+            say("seen"),
+        ]));
+        let (mut runner, _parts) = assemble(Arc::clone(&provider), Options::named("t-with-inbox"));
+        let _wired = runner.with_inbox(host_inbox.clone());
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        let installed = roles(&runner);
+        // The same turn fed through the inbox `new` creates, before the turn: the installed box must not change
+        // where the message lands, only whose box the loop reads.
+        let control_provider = Arc::new(ScriptedProvider::new(vec![
+            run_script("c1", "1 + 1"),
+            say("seen"),
+        ]));
+        let (mut control, _control_parts) = assemble(
+            Arc::clone(&control_provider),
+            Options::named("t-with-inbox-control"),
+        );
+        control.inbox().send("hello from the host");
+        let control_output = run(&mut control, "go").await;
+        assert_eq!(
+            control_output.outcome(),
+            Outcome::Valid,
+            "the control turn is valid"
+        );
+        assert_eq!(
+            installed,
+            roles(&control),
+            "the installed box feeds the loop like a message sent through `inbox()`"
+        );
+        assert!(
+            installed.iter().any(|message| matches!(
+                message,
+                Message::User { content, .. } if content == "hello from the host"
+            )),
+            "the host message entered the history"
+        );
+        // `inbox()` hands back the mounted box: its clones share its queue.
+        runner.inbox().send("later");
+        assert_eq!(
+            host_inbox.drain(),
+            vec!["later".to_owned()],
+            "the box the runner hands back is the one the host installed"
         );
     }
 
