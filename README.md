@@ -22,6 +22,32 @@ live: an agent definition carries no module list, and a subagent can only restri
 - `fs`, `shell`, `password`, `quantity`, `crypto`, `http`, `oci`, `feeds`, `prometheus`, `loki` (all off by
   default): relays of the `vynil-core` features of the same name, compiled into `Capabilities`.
 
+## Breaking changes in 0.6.0
+
+A soft source break, so 0.6.0 and not 0.5.3 (Cargo would serve a 0.5.3 to every `^0.5.2` dependent):
+
+- `WatcherSet::watchers()` returns `Vec<Watcher>` instead of `&[Watcher]` (the set is now shared behind a lock). A binding typed
+  `&[Watcher]` becomes `&[_]` (or call `.as_slice()` on the `Vec`); `.iter()`, `.len()` and `for` loops are unchanged.
+- `WatcherSet::add` and `remove`, and `SessionHost::runner` / `restore_runner`, take `&self` instead of `&mut self` / `self`: method calls
+  still compile, but a `let mut` that no longer needs `mut` now warns (an error under `#![deny(warnings)]`), and the UFCS form
+  `SessionHost::runner(host, state)` with an owned `host` no longer compiles. `with_budget`, `with_max_steps` and `with_overrun` lose
+  `const`.
+- A facade mounts one runner: a second `runner` on the same `SessionHost` returns `InvalidToolset` (the provider and the stores are consumed);
+  build one facade per session and share the `Arc` equipment.
+
+## Changed in 0.6.0
+
+- `SessionState` persists the timers of a session (`timers()`, `set_timers`; an older document reads back with no timers) so that a missed
+  deadline fires once, with its delay, after a restore (`agent-sessions/delegation#FR-12`).
+- `SessionHost` covers the whole delegation: `with_events` (watchers, timers and the event hub), `with_mcp_pump`, `tick(now)` — it advances the
+  limiter and the timers, drains the MCP notifications without ever blocking, and returns a `TickReport` whose `TurnLaunch` entries are the
+  `WatcherAction::LaunchTurn` requests the host decides to honour (the library never starts a turn by itself) — and `restore_delegation`, which
+  restores watchers and timers all or nothing. `attach_timers` is taken over by the facade.
+- `McpConnector::try_next_notification` (default `None`), `TimerSource::to_values` / `restore_values`, `WatcherSet::restore_from`,
+  `TurnRunner::with_inbox`.
+- The content of an MCP notification never reaches the model: a watcher injects its own fixed text, and the notification parameters are masked
+  before they reach the hub.
+
 ## Changed in 0.5.2
 
 - `TurnRunner::run_turn_until(message, cancel, stop)`: after the tool results of an iteration, a true `stop` ends the
