@@ -2,14 +2,14 @@ Spec: state
 
 Purpose:
   État persisté d'une session et sa (dé)sérialisation JSON : historique, segments, variables du scratchpad, source des fonctions, todo,
-    watchers, handles de runs en cours, compteurs de tokens, références (agent avec empreinte, ToolsetContext), versions de toolsets,
+    watchers, minuteurs persistés, handles de runs en cours, compteurs de tokens, références (agent avec empreinte, ToolsetContext), versions de toolsets,
     étiquettes, signaux de qualité, version de format (`agent-sessions/session#FR-2`, `agent-sessions/session#AC-1`, `agent-sessions/session#AC-5`).
 
 Owns:
   ./state.rs
 
 Exposes:
-  @SessionState (dont les accesseurs `todo()`, `watchers()`, `run_handles()` et les mutateurs `set_todo`, `set_watchers`, `set_run_handles`, listes de valeurs JSON opaques que l'hôte renseigne avant `save` et relit après la restauration)
+  @SessionState (dont les accesseurs `todo()`, `watchers()`, `timers()`, `run_handles()` et les mutateurs `set_todo`, `set_watchers`, `set_timers`, `set_run_handles`, listes de valeurs JSON opaques que l'hôte renseigne avant `save` et relit après la restauration)
   @AgentRef
   @TokenCounters
   @SessionKind
@@ -32,7 +32,7 @@ Accepts:
 
 Returns:
   @SessionState: identifiant, version de format (@FormatVersion), @History, segments (@Segment, dans l'ordre), variables (nom → @TaggedValue),
-    fonctions (nom → texte source), todo, watchers, handles de runs en cours (valeurs JSON opaques pour l'instant), @TokenCounters
+    fonctions (nom → texte source), todo, watchers, minuteurs persistés et handles de runs en cours (valeurs JSON opaques pour l'instant), @TokenCounters
     (prompt, complétion, raisonnement), @AgentRef, nom du ToolsetContext, versions de toolsets, @Labels, signaux par tour (@TurnId → @RunSignals).
 
 Raises:
@@ -53,9 +53,15 @@ Must:
   @SessionState::with_kind retire ce que la nouvelle nature ne porte pas : la cible d'inspection quand la nature n'est plus `Config`, la session parente quand elle n'est plus `Sub` (décidé le 2026-10-29). @SessionState::set_inspection_target est un mutateur public (`&mut self`, état inchangé en cas de refus ; `None` efface la cible) : la cible d'inspection change en cours de session par construction, c'est l'exception à l'absence de mutateur public.
   La nature de la session est un champ de l'état (`agent-sessions/session#FR-2`) : absente à la lecture, elle vaut `Work` ; un sous-agent porte l'identifiant de sa session parente ; seule une session `Config` porte une cible d'inspection, qui se relit à l'identique (`agent-sessions#BR-8`). @SessionState::set_inspection_target sur une session qui n'est pas `Config` est refusé par une variante d'erreur dédiée (tâche #8).
   Sous la feature `ts-rs`, @SessionKind dérive `TS` sans changer la sérialisation serde ; la déclaration TypeScript décrit exactement la forme serde (`agent-sessions#NFR-4`).
+  Les minuteurs de la session ont un emplacement dans l'état, à l'image des watchers : une liste de valeurs JSON opaques, @SessionState::timers et
+    @SessionState::set_timers (`sebt3/lymaille#31`). L'hôte y écrit les valeurs rendues par `@TimerSource::timers` (../delegation/sources.sdd) avant la
+    sauvegarde et les relit après la restauration pour les rendre à `@TimerSource::restore` : c'est le maillon de persistance de `agent-sessions/delegation#FR-12`.
+    Absente à la lecture, la liste se relit vide sans changer la version de format (`agent-sessions/session#FR-10`, précédent des trois autres listes). Le Debug manuel porte le nombre de minuteurs.
 
 Must not:
   Écrire ou lire quoi que ce soit : le texte est rendu ou reçu, le stockage est l'affaire de @SessionStore.
+  Interpréter le contenu des minuteurs ni dépendre du domaine `delegation` : @TimerSource et @Timer ne sont pas des entrées de ce fichier,
+    la liste y reste opaque comme les trois autres.
 
 Depends on:
   ./id.sdd
@@ -175,3 +181,16 @@ Scenario: effacer la cible d'inspection
   [x] #8 Mutateurs publics `set_todo`, `set_watchers` et `set_run_handles` (listes de valeurs JSON opaques) sur @SessionState (Décision du 2026-10-31 (accord du développeur principal), lot Q1) : l'hôte, qui possède la todo, les watchers et le registre des runs, les renseigne avant `save` et les relit par les accesseurs après `restore_session` (`session` FR-2, `delegation` FR-14, AC-10) ; la librairie ne relie pas ces domaines. Scenario : un état dont les trois listes sont posées survit à une sauvegarde et à une relecture identiques ; la version de format ne change pas.
   [x] #12 `sebt3/lymaille#26` (lot 0.5.0, `agent-sessions/session#FR-19`) : dépend de ../session/history.sdd #5 — les mutateurs `pub(crate)` @SessionState::push_message et @SessionState::push_user_during_turn prennent l'@Timestamp en argument et le transmettent à l'historique ; test de l'aller-retour d'un état dont les messages portent des instants, et d'un état du format antérieur relu sans instants puis réécrit en 1.2 (avec ./format.sdd #4).
       Validé le 2026-12-01 (validator, mutant « horodatage à l'époque 0 » tué ; scripts/check complet vert).
+  [x] #13 `sebt3/lymaille#31` : champ `timers` de valeurs JSON opaques dans @SessionState et dans @StateRecord (absent lu vide), accesseur @SessionState::timers et mutateur @SessionState::set_timers à l'image de watchers et set_watchers, nombre de minuteurs dans le Debug ; assertion « minuteurs vides » ajoutée au test des champs optionnels absents. Aucun changement de version de format. Scenarios « les minuteurs persistés font l'aller-retour » et « un document sans minuteurs se relit sans minuteur ».
+      Validé le 2026-12-06 (validator, PASS, aucun mutant survivant : serde default retiré, into_state muet, set_timers no-op, timers() vide — tous tués ; `scripts/check` complet vert, harnais intact ; test d'intégration ./tests/state_timers.rs de la chaîne AC-6 vert, prochain déclenchement du périodique à 6000 confirmé contractuel par sources.sdd « strictement postérieur »).
+  [x] Amendement de `agent-sessions/session#FR-2` : l'énumération des champs de l'état nomme les minuteurs persistés (remontée par `sebt3/lymaille#31`, tranchée par le développeur principal le 2026-12-06 ; fait le 2026-12-06 dans ./../../dsd/agent-sessions/session.md).
+
+Scenario: les minuteurs persistés font l'aller-retour
+  Given un état dont @SessionState::set_timers a posé une liste de valeurs écrites depuis @TimerSource::timers
+  When il est sérialisé puis relu
+  Then la liste des minuteurs est égale à l'original et l'état est égal à l'original
+
+Scenario: un document sans minuteurs se relit sans minuteur
+  Given un document JSON écrit sans le champ `timers`, comme l'écrivait la 0.5.2
+  When il est lu
+  Then il se charge sans erreur, la liste des minuteurs est vide et la version de format est la courante

@@ -1,5 +1,5 @@
 //! Persisted state of a session and its JSON form. The state holds the history, the segments, the scratchpad variables and
-//! functions, the todo, the watchers, the run handles, the token counters, the agent reference, the toolset context and
+//! functions, the todo, the watchers, the timers, the run handles, the token counters, the agent reference, the toolset context and
 //! versions, the labels, and the quality signals of each turn (`agent-sessions/session#FR-2`, `agent-sessions/session#AC-1`,
 //! `agent-sessions/session#AC-5`). It holds names and references only, never a secret (`agent-sessions#CON-3`). Reading and
 //! writing work on text: the storage belongs to `SessionStore`.
@@ -158,6 +158,7 @@ pub struct SessionState {
     functions: BTreeMap<String, String>,
     todo: Vec<serde_json::Value>,
     watchers: Vec<serde_json::Value>,
+    timers: Vec<serde_json::Value>,
     run_handles: Vec<serde_json::Value>,
     tokens: TokenCounters,
     labels: Labels,
@@ -198,6 +199,8 @@ struct StateRecord {
     #[serde(default)]
     watchers: Vec<serde_json::Value>,
     #[serde(default)]
+    timers: Vec<serde_json::Value>,
+    #[serde(default)]
     run_handles: Vec<serde_json::Value>,
     #[serde(default)]
     tokens: TokenCounters,
@@ -233,6 +236,7 @@ impl StateRecord {
             functions: self.functions,
             todo: self.todo,
             watchers: self.watchers,
+            timers: self.timers,
             run_handles: self.run_handles,
             tokens: self.tokens,
             labels: self.labels,
@@ -258,7 +262,7 @@ fn read_error(error: &serde_json::Error) -> SessionError {
 
 impl SessionState {
     /// Builds the state of a new session. The format version is the current one; the history, segments, variables,
-    /// functions, todo, watchers, run handles, labels and signals are empty.
+    /// functions, todo, watchers, timers, run handles, labels and signals are empty.
     #[must_use]
     pub fn new<C: Into<String>>(
         id: SessionId,
@@ -284,6 +288,7 @@ impl SessionState {
             functions: BTreeMap::new(),
             todo: Vec::new(),
             watchers: Vec::new(),
+            timers: Vec::new(),
             run_handles: Vec::new(),
             tokens: TokenCounters::default(),
             labels: Labels::new(),
@@ -409,6 +414,12 @@ impl SessionState {
     #[must_use]
     pub const fn watchers(&self) -> &[serde_json::Value] {
         self.watchers.as_slice()
+    }
+
+    /// Returns the timers persisted with the session, as opaque JSON values.
+    #[must_use]
+    pub const fn timers(&self) -> &[serde_json::Value] {
+        self.timers.as_slice()
     }
 
     /// Returns the handles of the runs in progress, as opaque JSON values.
@@ -548,6 +559,13 @@ impl SessionState {
         self.watchers = watchers;
     }
 
+    /// Replaces the timers with `timers`, given as opaque JSON values. The host writes the values rendered by
+    /// `TimerSource::timers` here before a save and reads them back after a restore to hand them over to
+    /// `TimerSource::restore`.
+    pub fn set_timers(&mut self, timers: Vec<serde_json::Value>) {
+        self.timers = timers;
+    }
+
     /// Replaces the handles of the runs in progress with `run_handles`, given as opaque JSON values. The host owns the run
     /// registry: it sets the handles before a save and reads them back after a restore.
     pub fn set_run_handles(&mut self, run_handles: Vec<serde_json::Value>) {
@@ -617,6 +635,7 @@ impl std::fmt::Debug for SessionState {
             .field("functions", &self.functions.len())
             .field("todo", &self.todo.len())
             .field("watchers", &self.watchers.len())
+            .field("timers", &self.timers.len())
             .field("run_handles", &self.run_handles.len())
             .field("labels", &self.labels.iter().count())
             .field("signals", &self.signals.len())
@@ -875,6 +894,7 @@ mod tests {
         assert!(state.functions().is_empty(), "the functions must be empty");
         assert!(state.todo().is_empty(), "the todo must be empty");
         assert!(state.watchers().is_empty(), "the watchers must be empty");
+        assert!(state.timers().is_empty(), "the timers must be empty");
         assert!(state.run_handles().is_empty(), "the run handles must be empty");
         assert_eq!(
             state.tokens(),
@@ -1523,6 +1543,48 @@ mod tests {
             state.signals().get(&TurnId::new(1)).and_then(RunSignals::outcome),
             Some(Outcome::Valid),
             "a second record of the same turn replaces the first"
+        );
+    }
+
+    // Scenario: les minuteurs persistés font l'aller-retour
+    #[test]
+    fn persisted_timers_round_trip() {
+        let mut state = minimal();
+        // The shape is arbitrary: the list stays opaque here, like the three other lists.
+        let timers = vec![
+            json!({"id": "daily", "schedule": {"kind": "deadline", "at_ms": 1000}}),
+            json!({"id": "heartbeat", "schedule": {"kind": "periodic", "period_ms": 1000, "next_ms": 2000}}),
+        ];
+        state.set_timers(timers.clone());
+
+        let text = state.to_json().expect("a state with timers must serialize");
+        let restored = SessionState::from_json(&text).expect("the text written by to_json must load");
+
+        assert_eq!(
+            restored.timers(),
+            timers.as_slice(),
+            "the timers must survive a round trip"
+        );
+        assert_eq!(
+            restored, state,
+            "the whole state must be identical after a round trip"
+        );
+    }
+
+    // Scenario: un document sans minuteurs se relit sans minuteur
+    #[test]
+    fn document_without_timers_loads_empty() {
+        let text = minimal_document(&json!({}));
+        assert!(
+            !text.contains("timers"),
+            "the document must be written without the timers field, the way 0.5.2 wrote it, got {text}"
+        );
+        let state = SessionState::from_json(&text).expect("a document written without timers must load");
+        assert!(state.timers().is_empty(), "the timers must be empty");
+        assert_eq!(
+            state.format(),
+            FormatVersion::CURRENT,
+            "a document without timers must read under the current format version"
         );
     }
 
