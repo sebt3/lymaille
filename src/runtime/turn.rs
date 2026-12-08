@@ -566,6 +566,9 @@ enum Inference {
     End(Finish),
 }
 
+/// The shared hook the runner calls on its state just before every save (`src/runtime/turn.sdd`).
+type BeforeSave = Arc<dyn Fn(&mut SessionState) + Send + Sync>;
+
 /// Runs the turns of one session.
 #[non_exhaustive]
 pub struct TurnRunner<P, C, S> {
@@ -583,6 +586,7 @@ pub struct TurnRunner<P, C, S> {
     agent: String,
     natives: BTreeMap<String, Arc<dyn NativeTool>>,
     edits: Option<Arc<SessionEdits>>,
+    before_save: Option<BeforeSave>,
 }
 
 impl<P, C, S> std::fmt::Debug for TurnRunner<P, C, S> {
@@ -658,6 +662,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             agent,
             natives: BTreeMap::new(),
             edits: None,
+            before_save: None,
         }
     }
 
@@ -695,6 +700,18 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
     /// mounted runner without holding it; [`Self::inbox`] keeps handing back the box that is mounted.
     pub fn with_inbox(&mut self, inbox: UserInbox) -> &mut Self {
         self.inbox = inbox;
+        self
+    }
+
+    /// Installs the shared hook called on the state of the runner **just before every save**: it modifies the state
+    /// the runner keeps, not a copy. A turn with no save (a lease lost) calls nothing. Chainable, like
+    /// [`Self::with_session_edits`].
+    ///
+    /// The runner holds a single hook slot, which the session facade ([`crate::SessionHost`]) occupies when it is
+    /// equipped by its `with_events`: a host that calls this on the runner the facade mounted replaces the facade's
+    /// harvest.
+    pub fn with_before_save(&mut self, hook: BeforeSave) -> &mut Self {
+        self.before_save = Some(hook);
         self
     }
 
@@ -770,6 +787,9 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         if lease_lost {
             self.emitter.emit(EventKind::TurnLeaseLost { turn });
         } else {
+            if let Some(hook) = &self.before_save {
+                hook(&mut self.state);
+            }
             saved = self.store.save(&self.state).await;
         }
         drop(permit);
@@ -2597,6 +2617,88 @@ mod tests {
             "no TurnLeaseLost is emitted"
         );
         let _saved = saved_state(&parts, "t-lease-none").await;
+    }
+
+    // Scenario (turn.sdd) : le crochet avant sauvegarde voit chaque sauvegarde
+    #[tokio::test]
+    async fn the_before_save_hook_sees_every_save() {
+        let provider = Arc::new(ScriptedProvider::new(vec![say("done")]));
+        let (mut runner, parts) = assemble(Arc::clone(&provider), Options::named("t-hook"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let _hook = runner.with_before_save(Arc::new(move |state: &mut SessionState| {
+            let _counted = counted.fetch_add(1, Ordering::SeqCst);
+            state.set_watchers(vec![json!({"id": "pose-par-le-crochet"})]);
+        }));
+        let output = run(&mut runner, "hello").await;
+        assert_eq!(
+            output.outcome(),
+            Outcome::Valid,
+            "a plain answer still ends the turn"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the hook ran for the one save of the turn"
+        );
+        assert!(
+            runner
+                .state()
+                .watchers()
+                .iter()
+                .any(|value| value.get("id").and_then(Value::as_str) == Some("pose-par-le-crochet")),
+            "the hook modified the state the runner keeps, not a copy"
+        );
+        let saved = saved_state(&parts, "t-hook").await;
+        assert!(
+            saved
+                .watchers()
+                .iter()
+                .any(|value| value.get("id").and_then(Value::as_str) == Some("pose-par-le-crochet")),
+            "the saved state carries what the hook placed just before the save"
+        );
+    }
+
+    // Scenario (turn.sdd) : le crochet avant sauvegarde voit chaque sauvegarde (bail perdu : pas d'appel)
+    #[tokio::test]
+    async fn a_lease_lost_turn_does_not_call_the_before_save_hook() {
+        let gate = Arc::new(TestGate::new(shared_state()));
+        let signal = gate.signal();
+        let lock: Arc<dyn TurnLock> = gate;
+        let options = Options {
+            turn_lock: Some(lock),
+            ..Options::named("t-hook-lost")
+        };
+        let (mut runner, parts) = assemble(Losing { signal }, options);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let _hook = runner.with_before_save(Arc::new(move |state: &mut SessionState| {
+            let _counted = counted.fetch_add(1, Ordering::SeqCst);
+            state.set_watchers(vec![json!({"id": "jamais-pose"})]);
+        }));
+        let output = runner
+            .run_turn("hello", &CancelHandle::new())
+            .await
+            .expect("a lease loss is not an error of the function");
+        assert_eq!(
+            output.outcome(),
+            Outcome::Cancelled,
+            "the lost lease cancels the turn"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "no save for the turn, so no call of the hook"
+        );
+        assert!(
+            parts
+                .store
+                .load(runner.state().id())
+                .await
+                .expect("the store loads")
+                .is_none(),
+            "the storage received no save for this turn"
+        );
     }
 
     // Scenario: outil inconnu

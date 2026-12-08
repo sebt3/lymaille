@@ -1196,9 +1196,10 @@ mod tests {
         assert_eq!(watchers.watchers().len(), 2, "the set holds exactly the bound");
     }
 
-    // Not a Scenario: the same gate covers the timers, so two concurrent scripts cannot exceed the timer bound
-    // either (watch.sdd, `Must`). The barrier makes the two scripts start together; the bound holds for any
-    // interleaving of the gate acquisitions.
+    // Not a Scenario: the same gate covers the timers (watch.sdd, `Must`). The barrier makes the two scripts start
+    // together, but the interleaving of the gate acquisitions stays up to the scheduler: this test is probabilistic
+    // evidence that the bound holds, it does not prove the gate is in place — an implementation without the gate
+    // could pass it too, should the scheduler happen to serialize the two scripts.
     #[test]
     fn two_concurrent_scripts_cannot_exceed_the_timer_bound() {
         let watchers = Arc::new(WatcherSet::new());
@@ -1294,6 +1295,127 @@ mod tests {
         assert!(
             !duplicate_error.contains(MAX_WATCHERS),
             "the duplicate is not reported as the maximum: `{duplicate_error}`"
+        );
+    }
+
+    /// A module engine over empty collections and a clock standing at `millis`, with the minimum period at one
+    /// second so that a one-second `every` reaches the range check.
+    fn engine_at(millis: i64) -> (Arc<TimerSource>, Engine) {
+        let timers = Arc::new(TimerSource::new());
+        let instant = Timestamp::from_millis(u64::try_from(millis).expect("the test instant fits a u64"));
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(instant));
+        let engine = engine_over(watch_module(
+            work_proof(),
+            Arc::new(WatcherSet::new()),
+            Arc::clone(&timers),
+            clock,
+            WatchSettings::default().min_period(Duration::from_secs(1)),
+        ));
+        (timers, engine)
+    }
+
+    // Not a Scenario: the integer boundary is exact. A clock at `i64::MAX - 1000` ms places a one-second timer at
+    // exactly `i64::MAX`, still an integer; one millisecond further, the same one second lands beyond it and both
+    // `after` and `every` refuse it (watch.sdd, `Raises`).
+    #[test]
+    fn the_integer_boundary_is_exact_for_after_and_every() {
+        // The edge: a one-second placement lands exactly at `i64::MAX` and is accepted.
+        let (timers, engine) = engine_at(i64::MAX - 1000);
+        place(&engine, r#"watch::after("t", 1)"#);
+        place(&engine, r#"watch::every("u", 1)"#);
+        let scheduled = timers.timers().expect("the timers are readable");
+        assert_eq!(scheduled.len(), 2, "the two placements at the edge are accepted");
+        let edge = Timestamp::from_millis(u64::try_from(i64::MAX).expect("i64::MAX fits a u64"));
+        assert!(
+            scheduled.iter().all(|timer| timer.trigger() == edge),
+            "the two timers are due at exactly `i64::MAX` milliseconds"
+        );
+
+        // One millisecond past the edge: the same one-second delay lands beyond `i64::MAX` and is refused.
+        let (past_timers, past_engine) = engine_at(i64::MAX - 999);
+        let after_error = refusal(&past_engine, r#"watch::after("t", 1)"#);
+        assert!(
+            after_error.contains(OUT_OF_RANGE),
+            "the deadline one millisecond past the edge is refused: `{after_error}`"
+        );
+        let every_error = refusal(&past_engine, r#"watch::every("u", 1)"#);
+        assert!(
+            every_error.contains(OUT_OF_RANGE),
+            "the periodic timer one millisecond past the edge is refused: `{every_error}`"
+        );
+        assert!(
+            past_timers.timers().expect("the timers are readable").is_empty(),
+            "nothing is placed by either refusal"
+        );
+    }
+
+    // Not a Scenario: a periodic timer cannot take an identifier a standing deadline already holds, whatever the
+    // function that stands; the refusal carries no value of the script.
+    #[test]
+    fn a_periodic_timer_cannot_take_an_identifier_a_deadline_already_holds() {
+        let (_watchers, timers, engine) = module_engine(WatchSettings::default());
+        place(&engine, r#"watch::after("t1", 60)"#);
+        let before = timers.timers().expect("the timers are readable");
+
+        let error = refusal(&engine, r#"watch::every("t1", 60)"#);
+        assert!(
+            error.contains(ALREADY_IN_USE),
+            "the refusal carries the fixed duplicate text: `{error}`"
+        );
+        assert!(
+            !error.contains("t1"),
+            "the duplicate refusal carries no script value, identifier included: `{error}`"
+        );
+        assert_eq!(
+            timers.timers().expect("the timers are readable"),
+            before,
+            "the standing deadline is unchanged"
+        );
+    }
+
+    // Not a Scenario: at the maximum, a timer identifier already taken is refused as a duplicate, not as the maximum;
+    // the duplicate check shares the gate of the maximum.
+    #[test]
+    fn a_timer_duplicate_is_refused_as_duplicate_even_at_the_maximum() {
+        let (_watchers, timers, engine) = module_engine(
+            WatchSettings::default()
+                .max_timers(1)
+                .min_period(Duration::from_secs(1)),
+        );
+        timers
+            .add(Timer::deadline("host-timer", Timestamp::from_millis(T0)))
+            .expect("the host addition is accepted");
+
+        // The source stands at the maximum: a new identifier hits the maximum...
+        let maximum_error = refusal(&engine, r#"watch::every("new-one", 60)"#);
+        assert!(
+            maximum_error.contains(MAX_TIMERS),
+            "a new identifier at the maximum is refused as the maximum: `{maximum_error}`"
+        );
+        // ...while the identifier already taken is refused as a duplicate, never as the maximum.
+        let duplicate_error = refusal(&engine, r#"watch::every("host-timer", 60)"#);
+        assert!(
+            duplicate_error.contains(ALREADY_IN_USE),
+            "the taken identifier is refused as a duplicate: `{duplicate_error}`"
+        );
+        assert!(
+            !duplicate_error.contains(MAX_TIMERS),
+            "the duplicate is not reported as the maximum: `{duplicate_error}`"
+        );
+        // `after` takes the same standing identifier: refused as a duplicate too, never as the maximum.
+        let after_error = refusal(&engine, r#"watch::after("host-timer", 60)"#);
+        assert!(
+            after_error.contains(ALREADY_IN_USE),
+            "the deadline of the taken identifier is refused as a duplicate: `{after_error}`"
+        );
+        assert!(
+            !after_error.contains(MAX_TIMERS),
+            "the deadline duplicate is not reported as the maximum: `{after_error}`"
+        );
+        assert_eq!(
+            timers.timers().expect("the timers are readable").len(),
+            1,
+            "the host timer stands alone"
         );
     }
 

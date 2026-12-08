@@ -22,7 +22,7 @@ use crate::clock::{Clock, Timestamp};
 use crate::context::{Budget, CompactionStrategy, DefaultStrategy};
 use crate::delegation::{
     DelegationResult, EventHub, InferenceLimiter, LocalCounter, MainAgent, ResultCollector, RunRegistry,
-    SubagentLauncher, TimerSource, WatcherSet, delegate_module, result_module,
+    SubagentLauncher, TimerSource, WatchSettings, WatcherSet, delegate_module, result_module, watch_module,
 };
 #[cfg(feature = "embedder")]
 use crate::modules::SemanticIndex;
@@ -195,6 +195,7 @@ struct Parts<P, S> {
     config: Option<Registration>,
     withdrawn: BTreeSet<String>,
     slot: Arc<InspectionSlot>,
+    watch: WatchSettings,
     #[cfg(feature = "embedder")]
     skill_index: Option<SemanticIndex>,
 }
@@ -265,6 +266,7 @@ impl<P: InferenceProvider + Clone, S: SessionStore>
                     config: None,
                     withdrawn: BTreeSet::new(),
                     slot: Arc::new(InspectionSlot::new()),
+                    watch: WatchSettings::default(),
                     #[cfg(feature = "embedder")]
                     skill_index: None,
                 },
@@ -466,6 +468,15 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
         self
     }
 
+    /// Sets the settings of the `watch` module of the session (`agent-sessions/delegation#FR-17`): the bounds and
+    /// the sources the mounted module applies. Without it, the defaults of [`WatchSettings`]. The equipment of the
+    /// module remains [`SessionHost::with_events`]; this chained setter only tunes the module.
+    #[must_use]
+    pub fn with_watch(self, settings: WatchSettings) -> Self {
+        self.with_parts(|parts| parts.watch = settings);
+        self
+    }
+
     /// Withdraws one native module of the table: the module is not mounted, even when its equipment was given, and a
     /// module the table mounts without equipment (`session`, `todo`) is withdrawn the same way. A name absent of the
     /// table of the mounted nature is a no-op. Chainable and cumulative (`agent-sessions/session#DEC-2`).
@@ -484,6 +495,10 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
     ///
     /// The façade attaches the timer source to the hub itself, once, on the first mount or tick that uses them: the
     /// host that gives `with_events` does not call [`EventHub::attach_timers`] (`agent-sessions/delegation#FR-10`).
+    ///
+    /// Equipped, the façade harvests the live collections into every state it mounts: when a saved session resumes,
+    /// [`SessionHost::restore_delegation`] is **mandatory**, or else the persisted state is replaced by empty
+    /// collections.
     #[must_use]
     pub fn with_events(
         mut self,
@@ -607,6 +622,9 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
     /// ([`WatcherSet::restore_from`]). An absent content reads as an empty collection. Without
     /// [`SessionHost::with_events`], does nothing.
     ///
+    /// When a saved session resumes, this call is **mandatory**: the mount harvests the live collections into the
+    /// restored state, so without it the persisted state is replaced by empty collections.
+    ///
     /// # Errors
     ///
     /// Returns [`DelegationError::InvalidWatcher`](crate::delegation::DelegationError::InvalidWatcher) for a
@@ -649,6 +667,21 @@ where
     Some(held)
 }
 
+/// Builds the `watch` module of the work agent over the event trio of the host and the settings of
+/// [`SessionHost::with_watch`] (`agent-sessions/delegation#FR-16`, `FR-17`). `None` when the façade is not equipped:
+/// the equipment check refuses such a mount unless the module is withdrawn, so this arm never runs unequipped.
+fn mount_watch<P, S>(parts: &Parts<P, S>, events: Option<&Events>) -> Option<Module> {
+    let events = events?;
+    let main = MainAgent::from_definition(&parts.definition)?;
+    Some(watch_module(
+        main,
+        Arc::clone(&events.watchers),
+        Arc::clone(&events.timers),
+        Arc::clone(&parts.clock),
+        parts.watch.clone(),
+    ))
+}
+
 /// Attaches the timer source of the equipped hub once per façade, before its collections are used
 /// (`agent-sessions/delegation#FR-10`).
 fn attach_once(events: &Events, attached: &AtomicBool) -> DelegationResult<()> {
@@ -663,8 +696,8 @@ fn attach_once(events: &Events, attached: &AtomicBool) -> DelegationResult<()> {
 /// The whole mount: equipment, selection, resolution, compatibility, assembly, engine, prompt, tools and runner.
 /// Nothing is mounted nor registered when any step fails; the omissions of the assembly are emitted, not failures.
 /// When the façade is equipped for delegation, the state is harvested from the watcher set and the timer source, the
-/// timer source is attached to the hub once, and the façade's inbox is installed in the runner
-/// (`sebt3/lymaille#32`).
+/// harvest repeats before every save through the pre-save hook of the runner, the timer source is attached to the hub
+/// once, and the façade's inbox is installed in the runner (`sebt3/lymaille#32`, `agent-sessions/delegation#AC-12`).
 fn mount<P: InferenceProvider, C: CompactionStrategy, S: SessionStore>(
     mountable: Mountable<P, C, S>,
     common: &Common,
@@ -672,7 +705,7 @@ fn mount<P: InferenceProvider, C: CompactionStrategy, S: SessionStore>(
     make_pad: impl FnOnce(Arc<ScratchpadEngine>) -> Scratchpad,
 ) -> Result<TurnRunner<P, C, S>, ToolsetsError> {
     let Mountable { mut parts, strategy } = mountable;
-    let missing = unequipped(&parts, &state);
+    let missing = unequipped(&parts, &state, common);
     if !missing.is_empty() {
         return Err(ToolsetsError::Unequipped { modules: missing });
     }
@@ -692,6 +725,7 @@ fn mount<P: InferenceProvider, C: CompactionStrategy, S: SessionStore>(
         &resolved,
         &state,
         &limits,
+        common.events.as_ref(),
     )?;
     let context = SegmentContext::new(
         prompt,
@@ -751,8 +785,8 @@ fn mount<P: InferenceProvider, C: CompactionStrategy, S: SessionStore>(
     Ok(runner)
 }
 
-/// Installs the facade's inbox in the mounted runner and attaches its timer source once
-/// (`sebt3/lymaille#32`).
+/// Installs the facade's inbox in the mounted runner, attaches its timer source once, and installs the harvest hook
+/// called before every save (`sebt3/lymaille#32`, `agent-sessions/delegation#AC-12`).
 fn seat_in_runner<P, C, S>(runner: &mut TurnRunner<P, C, S>, common: &Common) -> Result<(), ToolsetsError>
 where
     P: InferenceProvider,
@@ -763,6 +797,12 @@ where
     let Some(events) = &common.events else {
         return Ok(());
     };
+    let watchers = Arc::clone(&events.watchers);
+    let timers = Arc::clone(&events.timers);
+    let _hook = runner.with_before_save(Arc::new(move |state: &mut SessionState| {
+        state.set_watchers(watchers.to_values());
+        state.set_timers(timers.to_values());
+    }));
     attach_once(events, &common.attached).map_err(|error| ToolsetsError::InvalidToolset {
         name: "timer".to_owned(),
         reason: "the timer source could not be attached to the event hub",
@@ -833,7 +873,7 @@ fn check<P, S>(parts: &Parts<P, S>, selected: &[Toolset]) -> Result<(), Toolsets
 
 /// The modules of the session table that need host equipment they do not get and that are not withdrawn, in the order
 /// of the table. Nothing is mounted while the list is not empty.
-fn unequipped<P, S>(parts: &Parts<P, S>, state: &SessionState) -> Vec<String> {
+fn unequipped<P, S>(parts: &Parts<P, S>, state: &SessionState, common: &Common) -> Vec<String> {
     let table = native_modules(
         parts.definition.kind(),
         state.parent().is_some(),
@@ -842,21 +882,19 @@ fn unequipped<P, S>(parts: &Parts<P, S>, state: &SessionState) -> Vec<String> {
     table
         .iter()
         .filter(|module| !parts.withdrawn.contains(module.name()))
-        .filter(|module| !equipped(parts, module))
+        .filter(|module| !equipped(parts, module, common))
         .map(|module| module.name().to_owned())
         .collect()
 }
 
-/// Whether the host gave the equipment a module of the table needs; `todo`, `session` and `watch` need none. A `user` or
-/// `shared` Memory level also needs its role bound to a non-blank reference in the context
-/// (`agent-sessions/session#DEC-2`).
-fn equipped<P, S>(parts: &Parts<P, S>, module: &NativeModule) -> bool {
+/// Whether the host gave the equipment a module of the table needs; `todo` and `session` need none. The equipment of
+/// `watch` is the event trio of the host: without `with_events`, the module is unequipped unless it is withdrawn
+/// (`agent-sessions/delegation#FR-16`). A `user` or `shared` Memory level also needs its role bound to a non-blank
+/// reference in the context (`agent-sessions/session#DEC-2`).
+fn equipped<P, S>(parts: &Parts<P, S>, module: &NativeModule, common: &Common) -> bool {
     match module {
-        // `todo`, `session` and `watch` need none: the equipment of `watch` is the event hub of the host
-        // (`SessionHost::with_events`), which `Parts` does not hold until the run that mounts the module
-        // (`host.sdd` #7); answering `true` keeps the existing work sessions mountable, and `build_engine` does not
-        // register the module for the same reason.
-        NativeModule::Todo | NativeModule::Session | NativeModule::Watch => true,
+        NativeModule::Todo | NativeModule::Session => true,
+        NativeModule::Watch => common.events.is_some(),
         NativeModule::MemorySession => parts.memory.contains_key(&MemoryLevel::Session),
         NativeModule::MemoryShared => {
             parts.memory.contains_key(&MemoryLevel::Shared) && role_bound(&parts.context, "shared")
@@ -1081,12 +1119,17 @@ type Mounted = (Arc<ScratchpadEngine>, Option<Arc<SessionEdits>>);
 /// presentation of the toolsets, with `session_context()` registered. The equipment was checked before, so a module
 /// that is not withdrawn finds its equipment here. Returns the shared engine and the edits
 /// cell when the `session` module was mounted.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the engine build of src/host.sdd hands six distinct collaborators of one session: the parts, the presentation, the resolved context, the state, the limits and the event trio"
+)]
 fn build_engine<P, S>(
     parts: &mut Parts<P, S>,
     presentation: Presentation,
     resolved: &ResolvedContext,
     state: &SessionState,
     limits: &ScratchpadLimits,
+    events: Option<&Events>,
 ) -> Result<Mounted, ToolsetsError> {
     let table = native_modules(
         parts.definition.kind(),
@@ -1138,9 +1181,7 @@ fn build_engine<P, S>(
                     parts.delegate.take().map(|factory| factory(cancel)),
                 )
             }
-            // Temporary arm until the run that mounts the module (`host.sdd` #7): `watch` is listed for the work agent
-            // but not registered here yet; that run registers it over the event hub of the host.
-            NativeModule::Watch => builder,
+            NativeModule::Watch => option_module(builder, name, mount_watch(parts, events)),
             NativeModule::Result => option_module(builder, name, parts.collector.take().map(result_module)),
             NativeModule::Session => {
                 let cell = Arc::new(SessionEdits::new());
@@ -1179,7 +1220,8 @@ mod tests {
     use crate::context::DefaultStrategy;
     use crate::delegation::{
         DelegationError, DelegationResult, EventHub, LaunchRequest, ResultCollector, RunRegistry,
-        SubagentLauncher, SubagentOutcome, Timer, TimerSource, Watcher, WatcherAction, WatcherSet,
+        SubagentLauncher, SubagentOutcome, Timer, TimerSource, WatchSettings, Watcher, WatcherAction,
+        WatcherSet,
     };
     use crate::host::SessionHost;
     use crate::modules::{
@@ -1529,6 +1571,13 @@ mod tests {
                 )
                 .expect("the registry accepts its declared sub-agents");
                 host.with_delegate(Arc::new(registry))
+                    // The equipment of `watch` is the event trio: the rig gives one, empty, so the work table
+                    // mounts whole in every work session of these tests.
+                    .with_events(
+                        Arc::new(EventHub::new()),
+                        Arc::new(WatcherSet::new()),
+                        Arc::new(TimerSource::new()),
+                    )
             }
             AgentKind::Config => host
                 .with_toolset_builder(InMemoryToolsets::new(RENDER_CAP), NoDrafts)
@@ -1632,7 +1681,8 @@ mod tests {
                 "memory_session",
                 "memory_user",
                 "session",
-                "todo"
+                "todo",
+                "watch"
             ],
             "the mounted modules are exactly the work table beside the toolset, got {modules}"
         );
@@ -1890,6 +1940,7 @@ mod tests {
         .with_memory_store(MemoryLevel::User, Arc::new(InMemoryMemoryStore::new()));
         let mut runner = host
             .without_module("delegate")
+            .without_module("watch")
             .runner(state_for("t-nodelegate", AgentKind::Work, None))
             .expect("the mount succeeds");
         let output = run(&mut runner, "go").await;
@@ -2003,6 +2054,181 @@ mod tests {
         );
     }
 
+    // --- Scenario: ce que l'agent arme est persisté avec le tour -------------------------------------------------
+
+    /// The parts a work test keeps on a host it equips itself: the store, the provider and the façade.
+    type WorkRig = (
+        SharedStore,
+        Arc<ScriptedProvider>,
+        SessionHost<Arc<ScriptedProvider>, Strategy, SharedStore>,
+    );
+
+    /// A work façade with the memory stores and the delegate module: everything the work table demands but the
+    /// delegation equipment, which the caller adds with `with_events` or withdraws the module.
+    fn work_host(session: &str, script: Vec<Reply>) -> WorkRig {
+        let mut definition =
+            AgentDefinition::new("main-agent".to_owned(), AgentKind::Work, TEMPLATE.to_owned());
+        definition = definition.with_delegable(vec!["worker".to_owned()]);
+        let store = SharedStore::default();
+        let provider = Arc::new(ScriptedProvider::new(script));
+        let clock_dyn: Arc<dyn crate::Clock> = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
+        let sink_dyn: Arc<dyn crate::EventSink> = Arc::new(RecordingSink::new());
+        let toolsets = vec![deploy_toolset()];
+        let meta = meta_for(&definition, &toolsets);
+        let host = SessionHost::new(
+            definition,
+            context_with("prod", &["deploy"]),
+            meta,
+            toolsets,
+            Capabilities::compiled(),
+            store.clone(),
+            Arc::clone(&provider),
+            profile(),
+            Arc::clone(&clock_dyn),
+            Arc::clone(&sink_dyn),
+            Arc::new(Redactor::new()),
+        )
+        .with_memory_store(MemoryLevel::Session, Arc::new(InMemoryMemoryStore::new()))
+        .with_memory_store(MemoryLevel::User, Arc::new(InMemoryMemoryStore::new()));
+        let registry = RunRegistry::new(
+            Arc::new(RefusingLauncher),
+            BTreeMap::from([("worker".to_owned(), (json!({"type": "object"}), 0))]),
+            Arc::clone(&sink_dyn),
+            clock_dyn,
+            Arc::new(EventHub::new()),
+            SessionId::new(session).expect("a session identifier"),
+        )
+        .expect("the registry accepts its declared sub-agents");
+        (store, provider, host.with_delegate(Arc::new(registry)))
+    }
+
+    /// A session equipped by `with_events`, whose scripted turn arms a watcher with `watch::on` and a timer with
+    /// `watch::after`: the state saved at the end of the turn carries both, armed during the turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_the_agent_armed_is_persisted_with_the_turn() {
+        let (store, _provider, host) = work_host(
+            "t-armed",
+            vec![
+                run_script(
+                    "c1",
+                    r#"watch::on("repondeur", "timer", "event.data.id == \"reveil\"", "Point")"#,
+                ),
+                run_script("c2", r#"watch::after("reveil", 120)"#),
+                say("done"),
+            ],
+        );
+        let watchers = Arc::new(WatcherSet::new());
+        let timers = Arc::new(TimerSource::new());
+        let host = host.with_events(
+            Arc::new(EventHub::new()),
+            Arc::clone(&watchers),
+            Arc::clone(&timers),
+        );
+        let mut runner = host
+            .runner(state_for("t-armed", AgentKind::Work, None))
+            .expect("the mount succeeds");
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.response(), "done", "the scripted turn ends on its answer");
+        let saved = store
+            .load(&SessionId::new("t-armed").expect("a session identifier"))
+            .await
+            .expect("the store answers")
+            .expect("the turn saved the state");
+        assert!(
+            !saved.watchers().is_empty(),
+            "the watcher armed during the turn is persisted with it"
+        );
+        assert!(
+            !saved.timers().is_empty(),
+            "the timer armed during the turn is persisted with it"
+        );
+        assert_eq!(
+            saved.watchers(),
+            watchers.to_values(),
+            "the saved state carries the watcher armed during the turn"
+        );
+        assert_eq!(
+            saved.timers(),
+            timers.to_values(),
+            "the saved state carries the timer armed during the turn"
+        );
+    }
+
+    // --- Scenario: sans événements, watch n'est pas équipé ----------------------------------------------------------
+
+    /// A work session equipped with everything but `with_events` is refused: `watch` is unequipped. Withdrawn
+    /// explicitly, the same session mounts.
+    #[test]
+    fn without_events_watch_is_unequipped() {
+        let (_refused_store, _refused_provider, refused_facade) = work_host("t-nowatch", Vec::new());
+        let error = refused_facade
+            .runner(state_for("t-nowatch", AgentKind::Work, None))
+            .expect_err("the mount must be refused: watch has no equipment");
+        let ToolsetsError::Unequipped { modules } = &error else {
+            panic!("the refusal must be Unequipped, got {error}");
+        };
+        assert_eq!(
+            modules,
+            &["watch".to_owned()],
+            "watch is the only unequipped module of the work table"
+        );
+        let (_mounted_store, _mounted_provider, mounted_facade) = work_host("t-nowatch", Vec::new());
+        assert!(
+            mounted_facade
+                .without_module("watch")
+                .runner(state_for("t-nowatch", AgentKind::Work, None))
+                .is_ok(),
+            "the mount succeeds once watch is withdrawn"
+        );
+    }
+
+    // --- Accepts: les réglages de with_watch sont ceux du module monté -----------------------------------------------
+
+    /// The settings of `with_watch` are the ones the mounted module applies: `launch_on` exists only when the
+    /// settings allow turn launches, and the defaults refuse it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_watch_settings_reach_the_mounted_module() {
+        const ARM: &str = r#"watch::launch_on("w1", "timer", "true", "Point")"#;
+        let plain_watchers = Arc::new(WatcherSet::new());
+        let (_plain_store, _plain_provider, plain_host) =
+            work_host("t-settings", vec![run_script("c1", ARM), say("done")]);
+        let plain_host = plain_host.with_events(
+            Arc::new(EventHub::new()),
+            Arc::clone(&plain_watchers),
+            Arc::new(TimerSource::new()),
+        );
+        let mut plain_runner = plain_host
+            .runner(state_for("t-settings", AgentKind::Work, None))
+            .expect("the mount succeeds");
+        let plain_output = run(&mut plain_runner, "go").await;
+        assert_eq!(plain_output.response(), "done");
+        assert!(
+            plain_watchers.watchers().is_empty(),
+            "without with_watch, the defaults refuse turn launches: launch_on placed nothing"
+        );
+
+        let tuned_watchers = Arc::new(WatcherSet::new());
+        let (_tuned_store, _tuned_provider, tuned_host) =
+            work_host("t-settings-tuned", vec![run_script("c1", ARM), say("done")]);
+        let tuned_host = tuned_host
+            .with_watch(WatchSettings::default().allow_turn_launch(true))
+            .with_events(
+                Arc::new(EventHub::new()),
+                Arc::clone(&tuned_watchers),
+                Arc::new(TimerSource::new()),
+            );
+        let mut tuned_runner = tuned_host
+            .runner(state_for("t-settings-tuned", AgentKind::Work, None))
+            .expect("the mount succeeds");
+        let tuned_output = run(&mut tuned_runner, "go").await;
+        assert_eq!(tuned_output.response(), "done");
+        assert_eq!(
+            tuned_watchers.watchers().len(),
+            1,
+            "with_watch granted the launch: the settings reached the mounted module"
+        );
+    }
+
     // --- Scenario: un module de la table sans équipement refuse le montage ----------------------------------------
 
     /// A host of the nature with the session store only: the rest of the equipment of the table is left to the test.
@@ -2034,7 +2260,8 @@ mod tests {
     }
 
     /// A work session without the user memory store nor the delegate equipment is refused: both are named, in the
-    /// order of the table, and nothing is emitted.
+    /// order of the table, and nothing is emitted. The event trio equips `watch`, so the scenario's list is exactly
+    /// the two modules the scenario names.
     #[test]
     fn a_table_module_without_equipment_refuses_the_mount() {
         let sink = Arc::new(RecordingSink::new());
@@ -2044,6 +2271,11 @@ mod tests {
             context_with("prod", &["deploy"]),
             Arc::clone(&sink),
             Arc::new(ScriptedProvider::new(Vec::new())),
+        )
+        .with_events(
+            Arc::new(EventHub::new()),
+            Arc::new(WatcherSet::new()),
+            Arc::new(TimerSource::new()),
         );
         let Err(error) = host.runner(state_for("t-unequipped", AgentKind::Work, None)) else {
             panic!("the mount must be refused: memory_user and delegate have no equipment");
@@ -2053,7 +2285,7 @@ mod tests {
         };
         assert_eq!(
             modules,
-            &["memory_user", "delegate"],
+            &["memory_user".to_owned(), "delegate".to_owned()],
             "every missing module is named, in the order of the table"
         );
         assert!(sink.events().is_empty(), "a refused mount emits nothing");
@@ -2115,6 +2347,8 @@ mod tests {
         .with_memory_store(MemoryLevel::Session, Arc::new(InMemoryMemoryStore::new()))
         .with_memory_store(MemoryLevel::User, users)
         .without_module("delegate")
+        // `watch` is equipped by `with_events`, which these hosts do not give: withdrawn explicitly.
+        .without_module("watch")
     }
 
     /// The names of the Memories the user level of a session lists, through the mounted module.
@@ -2259,7 +2493,14 @@ mod tests {
             Arc::clone(&provider),
         )
         .without_module("memory_user")
-        .without_module("delegate");
+        .without_module("delegate")
+        // The event trio equips `watch`: the scenario withdraws only `memory_user` and `delegate`, so `watch`
+        // mounts with its equipment and is presented beside the rest of the work table.
+        .with_events(
+            Arc::new(EventHub::new()),
+            Arc::new(WatcherSet::new()),
+            Arc::new(TimerSource::new()),
+        );
         let mut runner = host
             .runner(state_for("t-withdrawn", AgentKind::Work, None))
             .expect("the mount succeeds once the missing modules are withdrawn");
@@ -2272,7 +2513,7 @@ mod tests {
         let (_, modules) = tool_results(&runner).into_iter().next().expect("a script result");
         assert_eq!(
             names(&modules),
-            ["deploy", "memory_session", "session", "todo"],
+            ["deploy", "memory_session", "session", "todo", "watch"],
             "the presented modules are the work table less the withdrawn ones, got {modules}"
         );
     }
@@ -2610,6 +2851,10 @@ mod tests {
         let mut runner = host
             .runner(state_for("t-harvest", AgentKind::Work, None))
             .expect("the mount succeeds");
+        assert!(
+            !runner.state().watchers().is_empty() && !runner.state().timers().is_empty(),
+            "the mount harvests the collections into the state it gives the runner, before any turn"
+        );
         let output = run(&mut runner, "go").await;
         assert_eq!(output.response(), "done", "the simulated turn reaches its end");
         let saved = rig
@@ -2621,12 +2866,12 @@ mod tests {
         assert_eq!(
             saved.watchers(),
             watchers.to_values(),
-            "the saved state carries the watcher, given by the mount harvest"
+            "the saved state carries the watcher, given by the pre-save hook"
         );
         assert_eq!(
             saved.timers(),
             timers.to_values(),
-            "the saved state carries the timer, given by the mount harvest"
+            "the saved state carries the timer, given by the pre-save hook"
         );
     }
 
@@ -2753,19 +2998,13 @@ mod tests {
 
     // --- Scenario: une façade sans with_events reste la façade d'avant ------------------------------------------------
 
-    /// An unequipped façade mounts as before #32 — the state it hands the runner carries no watchers nor timers — its
-    /// `tick` reports nothing, and its `restore_delegation` does nothing.
+    /// An unequipped façade with `watch` withdrawn explicitly mounts as before #32 — the state it hands the runner
+    /// carries no watchers nor timers — its `tick` reports nothing, and its `restore_delegation` does nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_facade_without_events_is_the_facade_of_before() {
-        let first = rig(
-            AgentKind::Work,
-            "t-plain",
-            vec![deploy_toolset()],
-            context_with("prod", &["deploy"]),
-            vec![say("one")],
-        );
-        let mut runner = first
-            .host
+        let (first_store, _first_provider, first_facade) = work_host("t-plain", vec![say("one")]);
+        let first_facade = first_facade.without_module("watch");
+        let mut runner = first_facade
             .runner(state_for("t-plain", AgentKind::Work, None))
             .expect("the mount succeeds");
         let output = run(&mut runner, "go").await;
@@ -2774,16 +3013,14 @@ mod tests {
             runner.state().watchers().is_empty() && runner.state().timers().is_empty(),
             "nothing is harvested without with_events"
         );
-        let report = first
-            .host
+        let report = first_facade
             .tick(Timestamp::from_millis(1001))
             .expect("a tick without equipment never fails");
         assert!(
             report.launches().is_empty() && report.failures().is_empty(),
             "the report of an unequipped facade is empty"
         );
-        first
-            .host
+        first_facade
             .restore_delegation(runner.state(), Timestamp::from_millis(1001))
             .expect("restore_delegation does nothing without equipment");
 
@@ -2792,17 +3029,14 @@ mod tests {
             saved.agent().fingerprint().to_owned(),
             saved.toolset_versions().clone(),
         );
-        let restored = restore_session(&first.store, saved.id(), plain_engine(), &provenance)
+        let restored = restore_session(&first_store, saved.id(), plain_engine(), &provenance)
             .await
             .expect("the session restores");
-        let second = rig(
-            AgentKind::Work,
-            "t-plain",
-            vec![deploy_toolset()],
-            context_with("prod", &["deploy"]),
-            vec![say("two")],
-        );
-        let mut restored_runner = second.host.restore_runner(restored).expect("the restore mounts");
+        let (_second_store, _second_provider, second_facade) = work_host("t-plain", vec![say("two")]);
+        let mut restored_runner = second_facade
+            .without_module("watch")
+            .restore_runner(restored)
+            .expect("the restore mounts");
         let restored_output = run(&mut restored_runner, "go").await;
         assert_eq!(
             restored_output.response(),
