@@ -99,7 +99,8 @@ Scenario: les fonctions sont documentées
   Then chaque fonction a sa documentation, et celle de `after` nomme la source `timer`
 
 Tasks:
-  [ ] #1 Tests des Scenarios vus échouer, puis ./watch.rs ; déclaration dans ./mod.rs et ré-export de @WatchSettings et @watch_module dans ../lib.rs.
+  [x] #1 Tests des Scenarios vus échouer, puis ./watch.rs ; déclaration dans ./mod.rs et ré-export de @WatchSettings et @watch_module dans ../lib.rs.
+      Validé le 2026-12-08 (validator, PASS après un FAIL sur le test des bornes ; `scripts/check` complet vert, 1642 tests, couverture de ./watch.rs 96,95 % ; `specdd lint` 0). Consigné, non bloquant : la concurrence n'est prouvée que de façon probabiliste pour les watchers et pas pour les minuteurs ; trois mutants équivalents sur la borne de période.
 
 Done when:
   Les Scenarios sont verts et `scripts/check` complet passe.

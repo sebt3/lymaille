@@ -9,6 +9,7 @@ mod module;
 mod result;
 mod run;
 mod sources;
+mod watch;
 mod watcher;
 
 pub use capacity::{InferenceLimiter, LocalCounter, Permit, RequestCounter, announced_capacity};
@@ -22,4 +23,5 @@ pub use run::{
 pub use sources::{
     BUILTIN_SOURCES, EventHub, EventSource, Timer, TimerKind, TimerSource, WatchEvent, workspace_notification,
 };
+pub use watch::{WatchSettings, watch_module};
 pub use watcher::{Notification, Triggered, Watcher, WatcherAction, WatcherSet};

@@ -49,8 +49,8 @@ pub use delegation::{
     EventHub, EventSource, InferenceLimiter, LaunchRequest, LocalCounter, MainAgent, Notification, Permit,
     RequestCounter, ResultCollector, RunHandle, RunProgress, RunRecord, RunRegistry, SubagentLauncher,
     SubagentOutcome, SubagentStatus, Submission, Timer, TimerKind, TimerSource, Triggered, WatchEvent,
-    Watcher, WatcherAction, WatcherSet, announced_capacity, delegate_module, result_module, run_batch,
-    workspace_notification,
+    WatchSettings, Watcher, WatcherAction, WatcherSet, announced_capacity, delegate_module, result_module,
+    run_batch, watch_module, workspace_notification,
 };
 pub use host::{SessionHost, TickReport, TurnLaunch};
 pub use modules::{

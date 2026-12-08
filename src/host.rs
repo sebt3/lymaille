@@ -847,11 +847,16 @@ fn unequipped<P, S>(parts: &Parts<P, S>, state: &SessionState) -> Vec<String> {
         .collect()
 }
 
-/// Whether the host gave the equipment a module of the table needs; `todo` and `session` need none. A `user` or `shared`
-/// Memory level also needs its role bound to a non-blank reference in the context (`agent-sessions/session#DEC-2`).
+/// Whether the host gave the equipment a module of the table needs; `todo`, `session` and `watch` need none. A `user` or
+/// `shared` Memory level also needs its role bound to a non-blank reference in the context
+/// (`agent-sessions/session#DEC-2`).
 fn equipped<P, S>(parts: &Parts<P, S>, module: &NativeModule) -> bool {
     match module {
-        NativeModule::Todo | NativeModule::Session => true,
+        // `todo`, `session` and `watch` need none: the equipment of `watch` is the event hub of the host
+        // (`SessionHost::with_events`), which `Parts` does not hold until the run that mounts the module
+        // (`host.sdd` #7); answering `true` keeps the existing work sessions mountable, and `build_engine` does not
+        // register the module for the same reason.
+        NativeModule::Todo | NativeModule::Session | NativeModule::Watch => true,
         NativeModule::MemorySession => parts.memory.contains_key(&MemoryLevel::Session),
         NativeModule::MemoryShared => {
             parts.memory.contains_key(&MemoryLevel::Shared) && role_bound(&parts.context, "shared")
@@ -1133,6 +1138,9 @@ fn build_engine<P, S>(
                     parts.delegate.take().map(|factory| factory(cancel)),
                 )
             }
+            // Temporary arm until the run that mounts the module (`host.sdd` #7): `watch` is listed for the work agent
+            // but not registered here yet; that run registers it over the event hub of the host.
+            NativeModule::Watch => builder,
             NativeModule::Result => option_module(builder, name, parts.collector.take().map(result_module)),
             NativeModule::Session => {
                 let cell = Arc::new(SessionEdits::new());

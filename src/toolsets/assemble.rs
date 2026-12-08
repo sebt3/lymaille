@@ -668,6 +668,7 @@ mod tests {
             "memory_shared",
             "memory_user",
             "delegate",
+            "watch",
             "result",
             "session",
             "toolset_builder",

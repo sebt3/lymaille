@@ -30,6 +30,9 @@ pub enum NativeModule {
     MemoryUser(MemoryAccess),
     /// The `delegate` module: launches and tracks sub-agents. Given to a work agent only.
     Delegate,
+    /// The `watch` module: places, lists and removes the watchers and the timers of the session. Given to a work agent
+    /// only.
+    Watch,
     /// The `result` module: reports the result of a sub-agent. Given to every sub-agent, with or without a parent session.
     Result,
     /// The `session` module: never given to a sub-agent with no parent session, which has no title to set.
@@ -54,6 +57,7 @@ impl NativeModule {
             Self::MemoryShared => "memory_shared",
             Self::MemoryUser(_) => "memory_user",
             Self::Delegate => "delegate",
+            Self::Watch => "watch",
             Self::Result => "result",
             Self::Session => "session",
             Self::ToolsetBuilder => "toolset_builder",
@@ -70,12 +74,13 @@ impl NativeModule {
     clippy::pub_with_shorthand,
     reason = "rustfmt rewrites pub(in crate) into pub(crate), which this lint refuses: both are the crate visibility that unreachable_pub requires"
 )]
-pub(crate) const NATIVE_MODULE_NAMES: [&str; 11] = [
+pub(crate) const NATIVE_MODULE_NAMES: [&str; 12] = [
     "todo",
     "memory_session",
     "memory_shared",
     "memory_user",
     "delegate",
+    "watch",
     "result",
     "session",
     "toolset_builder",
@@ -101,7 +106,9 @@ pub fn native_modules(kind: AgentKind, has_parent: bool, has_shared_memory: bool
         AgentKind::Config => modules.push(NativeModule::MemoryUser(MemoryAccess::ReadWrite)),
     }
     match kind {
-        AgentKind::Work => modules.extend([NativeModule::Delegate, NativeModule::Session]),
+        AgentKind::Work => {
+            modules.extend([NativeModule::Delegate, NativeModule::Watch, NativeModule::Session]);
+        }
         AgentKind::Sub => {
             modules.push(NativeModule::Result);
             if has_parent {
@@ -136,6 +143,7 @@ mod tests {
                 NativeModule::MemoryShared,
                 NativeModule::MemoryUser(MemoryAccess::Read),
                 NativeModule::Delegate,
+                NativeModule::Watch,
                 NativeModule::Session,
             ],
             "a work agent gets the work modules and no configuration module"
@@ -222,6 +230,7 @@ mod tests {
                 NativeModule::MemorySession,
                 NativeModule::MemoryUser(MemoryAccess::Read),
                 NativeModule::Delegate,
+                NativeModule::Watch,
                 NativeModule::Session,
             ],
             "MemoryShared is absent when the host provides no shared level"
@@ -238,6 +247,7 @@ mod tests {
             NativeModule::MemoryShared,
             NativeModule::MemoryUser(MemoryAccess::Read),
             NativeModule::Delegate,
+            NativeModule::Watch,
             NativeModule::Result,
             NativeModule::Session,
             NativeModule::ToolsetBuilder,
@@ -275,6 +285,7 @@ mod tests {
                 NativeModule::MemoryShared => "memory_shared",
                 NativeModule::MemoryUser(_) => "memory_user",
                 NativeModule::Delegate => "delegate",
+                NativeModule::Watch => "watch",
                 NativeModule::Result => "result",
                 NativeModule::Session => "session",
                 NativeModule::ToolsetBuilder => "toolset_builder",
