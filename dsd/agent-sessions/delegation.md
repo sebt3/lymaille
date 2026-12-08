@@ -86,6 +86,52 @@ sous-agents prédéfinis.
     - **Source:** user instruction, 2026-10-25
     - **Verified by:** `AC-10`
 
+## Armement par l'agent : le module `watch`
+
+FR-8 à FR-10 et FR-12 livrent les watchers, les minuteurs et leurs sources, mais seul le code de l'hôte peut les poser :
+l'agent principal n'a aucune fonction pour le faire (constat du 2026-12-08 chez l'hôte miryad-core, dont le pilote de
+session tourne sans que rien ne puisse l'armer).
+
+- **FR-16 - MUST:** Un module Rhai `watch`, natif d'un agent principal (`Work`) et construit avec la même preuve de type
+  que `delegate` (FR-2), pose, liste et retire des watchers et des minuteurs de la session. Ni un sous-agent ni l'agent
+  de configuration ne l'ont : un run batch n'a pas de tour suivant.
+    - **Source:** user instruction, 2026-12-08
+    - **Verified by:** `AC-12`
+- **FR-17 - MUST:** Poser un watcher dont l'action lance un tour n'est possible que si l'hôte l'autorise à la
+  construction du module ; refusé par défaut. Sans autorisation la fonction n'existe pas dans le module.
+    - **Source:** user instruction, 2026-12-08
+    - **Verified by:** `AC-13`
+- **FR-18 - MUST:** Le module borne ce qu'il pose. Valeurs par défaut, toutes réglables par l'hôte : 20 watchers et 20
+  minuteurs par session, période d'au moins 60 secondes pour un minuteur périodique, 2 000 caractères pour un prédicat
+  et pour un texte. Un dépassement est une erreur Rhai qui ne cite aucune valeur fournie ; rien n'est posé.
+    - **Source:** user instruction, 2026-12-08
+    - **Verified by:** `AC-14`
+
+Conception retenue (à approuver avant les specs) :
+
+| Fonction | Effet |
+|---|---|
+| `watch::on(id, source, prédicat, texte)` | watcher qui injecte `texte` au tour suivant |
+| `watch::launch_on(id, source, prédicat, texte)` | watcher qui demande un tour (FR-17) |
+| `watch::after(id, secondes)` | minuteur à échéance, au moins 1 seconde |
+| `watch::every(id, secondes)` | minuteur périodique (FR-18) |
+| `watch::list()` | `#{watchers: [...], timers: [...]}` |
+| `watch::remove(id)`, `watch::remove_timer(id)` | rend vrai si quelque chose a été retiré |
+
+- Un minuteur seul ne notifie rien : il émet sur la source `timer` (FR-10) un événement qu'un watcher doit capter
+  (`event.data.id == "..."`). La description des fonctions le dit au modèle.
+- `source` est l'une des quatre sources fournies (FR-10), ou un nom que l'hôte déclare à la construction : un watcher sur
+  une source inconnue ne se déclencherait jamais, il est refusé.
+- Les identifiants sont bornés à 64 caractères ; un doublon est refusé, comme par @WatcherSet et @TimerSource.
+- Le module écrit dans les mêmes @WatcherSet et @TimerSource que l'hôte : aucune persistance nouvelle, aucun format
+  nouveau. Les bornes valent pour ce que le module pose, pas pour la restauration ni pour l'hôte, mais le décompte inclut
+  tout ce que la session porte.
+- Le prédicat reste évalué dans le moteur isolé (FR-8) : le module ne l'évalue jamais.
+- Le module peut retirer tout watcher de la session, y compris posé par l'hôte.
+- `watch` devient un nom de module natif réservé : un toolset de ce nom est refusé. Changement de comportement, donc
+  version 0.7.0.
+- La façade `SessionHost` monte le module quand l'hôte l'a équipée de watchers et de minuteurs.
+
 ## Idée réservée : MessageBoard
 
 Idée consignée, sans cas d'usage identifié ni exigence : elle reste une idée. Un sous-agent a aujourd'hui sa propre Memory
@@ -162,6 +208,13 @@ Source: user instruction, 2026-10-25 ; enveloppe, sujet et invalidation par l'h�
 - **AC-11:** Un sous-agent qui fait un appel d'outil exploratoire puis soumet un résultat accepté, dans un même tour à
   budget de plusieurs itérations, conclut `Valid` après exactement deux requêtes ; une soumission refusée laisse le tour se
   poursuivre pour la correction.
+
+- **AC-12:** Un agent principal pose un watcher et un minuteur par `watch` ; à l'échéance, la notification est injectée au
+  tour suivant et les deux sont relus après restauration. Un sous-agent et un agent de configuration n'ont pas le module.
+- **AC-13:** Sans autorisation de l'hôte, un script qui appelle `watch::launch_on` échoue et aucun watcher n'est posé ;
+  avec elle, le watcher demande un tour.
+- **AC-14:** Chaque borne dépassée (nombre, période, longueur) rend une erreur sans valeur fournie et ne pose rien ; une
+  borne changée par l'hôte est celle appliquée.
 
 ## Réalisation SpecDD
 
