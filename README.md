@@ -22,6 +22,26 @@ live: an agent definition carries no module list, and a subagent can only restri
 - `fs`, `shell`, `password`, `quantity`, `crypto`, `http`, `oci`, `feeds`, `prometheus`, `loki` (all off by
   default): relays of the `vynil-core` features of the same name, compiled into `Capabilities`.
 
+## Breaking changes in 0.7.0
+
+- `watch` is now a native module name: a toolset named `watch` is refused. `NATIVE_MODULE_NAMES` has twelve entries and
+  `native_modules` lists `NativeModule::Watch` for a work agent.
+- A `Work` session mounted through `SessionHost` needs `with_events`, which equips `watch`; without it the mount fails with
+  `Unequipped` naming `watch`, unless the host calls `without_module("watch")`.
+- With `with_events`, `restore_delegation` is mandatory when a session is resumed: the facade harvests the collections as
+  they are, so skipping it replaces the persisted watchers and timers with empty ones.
+
+## Changed in 0.7.0
+
+- New Rhai module `watch` (`watch_module`, `WatchSettings`) for the work agent: `on`, `launch_on`, `after`, `every`,
+  `list`, `remove`, `remove_timer`. `launch_on` exists only when the host allows turn launches (refused by default).
+  Defaults the host can change: 20 watchers, 20 timers, periods of at least 60 seconds, 2,000 characters per predicate and
+  per text. A timer alone notifies nothing: a watcher on the `timer` source has to catch it.
+- `SessionHost::with_watch` sets those limits. What the agent arms during a turn is persisted with that turn.
+- `TurnRunner::with_before_save`: a hook called on the state just before it is saved. It has a single slot, which the
+  facade uses.
+- `serde_json` is required at 1.0.157 or later (RUSTSEC-2026-0649).
+
 ## Breaking changes in 0.6.0
 
 A soft source break, so 0.6.0 and not 0.5.3 (Cargo would serve a 0.5.3 to every `^0.5.2` dependent):
