@@ -24,7 +24,7 @@ Must:
   Les dépendances d'un toolset sont des noms de @Capabilities : elles lui sont accessibles à l'évaluation de son module, et seulement celles qu'il déclare ; elles n'apparaissent ni dans le scope, ni dans @Presentation, ni dans l'introspection, sans exception (`agent-sessions/toolsets#FR-2`, `AC-1`). Aucune dépendance ne devient présentée par le fait d'être déclarée.
   Le module d'un toolset est celui de ses fonctions publiques : les sous-modules d'import des dépendances, que l'export brut de Rhai expose, en sont retirés avant de le présenter (Observed in: spikes/rhai-1-25, `private_dependencies`).
   Un toolset dont une dépendance n'est pas disponible est en échec, pas présenté à moitié.
-  Un toolset ne peut pas prendre le nom d'un module natif, quelle que soit la nature de la session : les onze noms de @NATIVE_MODULE_NAMES sont refusés (erreur `a name is a native module`, toolset retiré entier). Sans ce refus, le module natif remplacerait le toolset dans le moteur de session, qui enregistre les natifs après la présentation (`../scratchpad/engine.sdd`).
+  Un toolset ne peut pas prendre le nom d'un module natif, quelle que soit la nature de la session : les douze noms de @NATIVE_MODULE_NAMES sont refusés (erreur `a name is a native module`, toolset retiré entier). Sans ce refus, le module natif remplacerait le toolset dans le moteur de session, qui enregistre les natifs après la présentation (`../scratchpad/engine.sdd`).
   Un toolset dont un skill porte le nom réservé @RESERVED_SKILL_NAME (./native.sdd) est en échec entier, raison fixe
     `a skill name is reserved` : les autres toolsets sont présentés et la construction de @SkillTool de la session réussit toujours.
     Le refus de ./toolset.sdd côté constructeur ne suffit pas — une désérialisation antérieure à la règle peut amener le toolset
@@ -54,7 +54,7 @@ Scenario: une capacité de l'hôte reste cachée aussi
   Then c'est une erreur de module introuvable, et le toolset qui l'utilise fonctionne
 
 Scenario: un toolset qui prend le nom d'un module natif est refusé entier
-  Given un toolset nommé `todo` (ou `delegate`, `contexts`, ... : les onze noms natifs) et un autre toolset `other`
+  Given un toolset nommé `todo` (ou `delegate`, `contexts`, ... : les douze noms natifs, `watch` compris) et un autre toolset `other`
   When ils sont assemblés, quelle que soit la nature de la session
   Then le toolset natif est signalé en échec (`a name is a native module`), `other` est présenté seul, et le module natif n'est jamais remplacé
 

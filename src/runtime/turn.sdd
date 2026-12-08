@@ -35,6 +35,7 @@ Accepts:
   @TurnRunner::run_turn: le texte du message d'entrée et un @CancelHandle propre au tour ; asynchrone.
   @TurnRunner::run_turn_until: comme @TurnRunner::run_turn, plus une condition d'arrêt `&(dyn Fn() -> bool + Sync)` empruntée pour la durée du tour (lymaille 0.5.2, `agent-sessions/delegation#FR-15`) ; @TurnRunner::run_turn est `run_turn_until` avec une condition toujours fausse.
   @TurnRunner::inbox: aucun argument ; rend le @UserInbox de la session.
+  @TurnRunner::with_before_save (ajout 0.7.0, `&mut self`, chaînable) : une fonction partagée `Arc<dyn Fn(&mut SessionState) + Send + Sync>` appelée sur l'état du runner **juste avant chaque sauvegarde** ; elle modifie l'état gardé par le runner, pas une copie. Aucune sauvegarde (bail perdu) : pas d'appel. Sans ce chaîné, rien ne change.
   @TurnRunner::with_inbox (ajout `sebt3/lymaille#32`, `&mut self` comme @TurnRunner::with_session_edits) : un @UserInbox ; installe cette boîte à la place de celle que `new` crée par défaut, avant tout tour. Les clones d'une même boîte partageant sa file, un hôte qui garde une poignée peut alimenter le runner monté sans le détenir.
   @UserInbox::send: un texte ; ne bloque pas.
 
@@ -306,6 +307,11 @@ Scenario: l'inbox posé par l'hôte est celui que la boucle lit
   When un tour s'exécute avec un appel d'outil
   Then l'historique est identique à celui d'un runner non installé dont la boîte par défaut a reçu le même texte avant le tour, et @TurnRunner::inbox rend la boîte installée
 
+Scenario: le crochet avant sauvegarde voit chaque sauvegarde
+  Given un runner qui a reçu par @TurnRunner::with_before_save une fonction posant un watcher dans l'état
+  When un tour aboutit
+  Then l'état sauvegardé et @TurnRunner::state portent ce watcher ; un tour dont le bail est perdu n'appelle pas la fonction
+
 Tasks:
   [x] #12 Retrait du double de test `impl InferenceProvider for Arc<ScriptedProvider>` du `mod tests` de ./turn.rs, à la demande de ../agents/inference.sdd #15 (lot 0.3.1-A, `agent-sessions/agents#FR-11`) : l'implémentation blanket d'`inference.rs` entre en conflit de cohérence (E0119) avec ce double, et la délégation est identique (`self.as_ref()`), donc aucun comportement observé ne change. Part hors périmètre d'`inference.sdd`, inscrite ici. Validé le 2026-11-17 (validator : 74 tests `runtime::turn` verts inchangés, harnais intact).
   [x] #9 Réponse vide relancée une fois et raisonnement des réponses écartées conservé (lot 0.2-A3, `agent-sessions/session#FR-16`, `sebt3/lymaille#1` et `#2`) : tests des Scenarios « réponse vide » et « raisonnement tronqué », puis implémentation. Dépend des tâches 0.2-A1 (../session/history.sdd #4) et 0.2-A2 (../session/event.sdd #13). Les `match` exhaustifs sur @Message de `turn.rs` (estimation de caractères, décompte des appels et du raisonnement) traitent `Discarded` pour zéro.
@@ -329,3 +335,4 @@ Tasks:
       Validé le 2026-12-03 (validator, PASS) : vérification après run_tools et drain_inbox, run_turn délègue avec une condition toujours fausse, chemin arrêté sauvegardé au point commun de fin de tour ; trois Scenario assertés ; mutants « stop retiré », « stop avant les outils », « sauvegarde omise sur arrêt » et « stop prime sur l'annulation » tués ; aucune dépendance runtime → delegation ; scripts/check complet vert.
   [x] #15 `sebt3/lymaille#32` : @TurnRunner::with_inbox (`&mut self`, chaînable comme `with_session_edits`, installe la boîte avant tout tour) ; test du Scenario « l'inbox posé par l'hôte est celui que la boucle lit » vu échouer d'abord.
       Validé le 2026-12-06 (validator, PASS ; scripts/check complet vert) : Scenario amendé par l'orchestrateur avant validation — le texte versé avant le tour est drainé par `admit` au début du tour (comportement hérité du lot R1), le contrat est donc l'identité de comportement avec la boîte par défaut, assertée par historique témoin égal + `inbox()` rendant la boîte installée (file partagée prouvée). Mutant « with_inbox no-op » tué. Diff limité au mutateur et au test, boucle de tour intacte.
+  [ ] #16 (0.7.0) @TurnRunner::with_before_save sur **tous** les points de sauvegarde du runner ; test du Scenario d'abord. Pour ./host.sdd #7.

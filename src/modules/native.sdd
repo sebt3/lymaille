@@ -16,6 +16,7 @@ References:
   ../toolsets/config.sdd
   ../toolsets/builder.sdd
   ../delegation/module.sdd
+  ../delegation/watch.sdd
 
 Depends on:
   ../agents/definition.sdd
@@ -31,14 +32,14 @@ Accepts:
   @native_modules: une nature (@AgentKind), un booléen « la session a une session parente » et un booléen « l'hôte fournit un niveau de Memory partagé à cette session ». Le second vient du `SessionState::parent` (`agent-sessions/session#FR-2`) ; le troisième est décidé par l'hôte (voir #3).
 
 Returns:
-  @native_modules: la liste ordonnée des @NativeModule de la session. @NativeModule : `Todo`, `MemorySession`, `MemoryShared`, `MemoryUser(MemoryAccess)`, `Delegate`, `Result`, `Session`, `ToolsetBuilder`, `Contexts`, `Sessions`, `Inspect`. @MemoryAccess : `Read` ou `ReadWrite`. @NativeModule::name : le nom Rhai du module (`todo`, `memory_session`, `memory_shared`, `memory_user`, `delegate`, `result`, `session`, `toolset_builder`, `contexts`, `sessions`, `inspect`).
-  @NATIVE_MODULE_NAMES: les onze noms Rhai de @NativeModule::name, sans doublon, dans un tableau de taille fixe ; la liste ne dépend pas de la nature de la session. Un toolset ne peut pas prendre l'un de ces noms (`../toolsets/assemble.sdd`).
+  @native_modules: la liste ordonnée des @NativeModule de la session. @NativeModule : `Todo`, `MemorySession`, `MemoryShared`, `MemoryUser(MemoryAccess)`, `Delegate`, `Watch`, `Result`, `Session`, `ToolsetBuilder`, `Contexts`, `Sessions`, `Inspect`. @MemoryAccess : `Read` ou `ReadWrite`. @NativeModule::name : le nom Rhai du module (`todo`, `memory_session`, `memory_shared`, `memory_user`, `delegate`, `watch`, `result`, `session`, `toolset_builder`, `contexts`, `sessions`, `inspect`).
+  @NATIVE_MODULE_NAMES: les douze noms Rhai de @NativeModule::name, sans doublon, dans un tableau de taille fixe ; la liste ne dépend pas de la nature de la session. Un toolset ne peut pas prendre l'un de ces noms (`../toolsets/assemble.sdd`).
 
 Must:
   La table est la seule source des modules natifs ; aucune définition d'agent, aucun contexte ni aucun toolset n'en ajoute ou n'en retire (`agent-sessions#DEC-16`) :
-  - agent de travail : `Todo`, `MemorySession`, `MemoryShared` (si le niveau est fourni), `MemoryUser(Read)`, `Delegate`, `Session` ;
-  - sous-agent : `Todo`, `MemorySession`, `MemoryShared` (si le niveau est fourni), `MemoryUser(Read)`, `Result`, et `Session` seulement s'il a une session parente (un sous-agent d'un processus automatisé n'a pas de titre à donner) ; jamais `Delegate` ;
-  - agent de configuration : `Todo`, `MemorySession`, `MemoryUser(ReadWrite)`, `Session`, `ToolsetBuilder`, `Contexts`, `Sessions`, `Inspect` ; jamais `MemoryShared`, `Delegate` ni `Result`.
+  - agent de travail : `Todo`, `MemorySession`, `MemoryShared` (si le niveau est fourni), `MemoryUser(Read)`, `Delegate`, `Watch`, `Session` ;
+  - sous-agent : `Todo`, `MemorySession`, `MemoryShared` (si le niveau est fourni), `MemoryUser(Read)`, `Result`, et `Session` seulement s'il a une session parente (un sous-agent d'un processus automatisé n'a pas de titre à donner) ; jamais `Delegate` ni `Watch` ;
+  - agent de configuration : `Todo`, `MemorySession`, `MemoryUser(ReadWrite)`, `Session`, `ToolsetBuilder`, `Contexts`, `Sessions`, `Inspect` ; jamais `MemoryShared`, `Delegate`, `Watch` ni `Result`.
   Les deux modules de délégation sont distincts et suivent le porteur : `Delegate` sous le nom `delegate` lance et suit des sous-agents, `Result` sous le nom `result` rend le résultat d'un sous-agent (`agent-sessions/delegation#FR-1`, `FR-2`). Aucun module ne s'enregistre sous `delegation`.
   `ToolsetBuilder`, `Contexts`, `Sessions` et `Inspect` ne sont donnés à aucune session productive, quels que soient la définition, le contexte et les toolsets (`agent-sessions/toolsets#FR-8`, `FR-19`, `agent-sessions#BR-8`).
   L'introspection du pad n'est pas un module natif : elle est offerte à toutes les natures par le moteur (`agent-sessions/scratchpad#FR-3`).
@@ -47,7 +48,7 @@ Must:
 Scenario: un agent de travail
   Given la nature Work, aucune session parente, niveau partagé fourni
   When la table est lue
-  Then elle contient `Todo`, `MemorySession`, `MemoryShared`, `MemoryUser(Read)`, `Delegate` et `Session`, et aucun module de configuration ni `Result`
+  Then elle contient `Todo`, `MemorySession`, `MemoryShared`, `MemoryUser(Read)`, `Delegate`, `Watch` et `Session`, et aucun module de configuration ni `Result`
 
 Scenario: un sous-agent rattaché à un humain
   Given la nature Sub avec une session parente
@@ -83,3 +84,4 @@ Tasks:
       Tranché le 2026-11-22 par le développeur principal : deux items selon le porteur, `Delegate` sous `delegate` pour @AgentKind::Work et `Result` sous `result` pour @AgentKind::Sub ; `agent-sessions#DEC-16` amendé en ce sens. La correction de la table est la tâche #14.
   [x] #14 Lot 0.4.0-F (suite de #13) : tests puis implémentation — @NativeModule perd `Delegation` et gagne `Delegate` (nom `delegate`, donné à @AgentKind::Work) et `Result` (nom `result`, donné à @AgentKind::Sub, avec ou sans session parente) ; signature de @native_modules inchangée ; les quatre Scenarios ci-dessus repris sur les listes complètes.
       Validé le 2026-11-22 (validator) : les 11 items et leurs noms Rhai conformes à `Returns`, rouge vu (`E0599` sur `Delegate`/`Result`), `scripts/check` complet vert, couverture de ./native.rs à 100 %, harnais intact. `scripts/mutants` ne génère 0 mutant sur ce fichier (construction de liste par `push`, hors familles mutées) : la garantie vient des assertions sur listes complètes. La table n'est appelée par aucun code de production de la crate : elle est lue par l'hôte (`Purpose`).
+  [ ] #15 `agent-sessions/delegation#FR-16` (0.7.0) : @NativeModule gagne `Watch` (nom `watch`, agent de travail seulement, entre `Delegate` et `Session`) et @NATIVE_MODULE_NAMES passe à douze ; tests des listes complètes d'abord. `#4` de ../modules/native.sdd (liste de onze noms) est historique.

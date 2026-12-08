@@ -1,0 +1,100 @@
+Spec: watch
+
+Purpose:
+  Module Rhai `watch` de l'agent principal : poser, lister et retirer les watchers et les minuteurs de sa session, dans des bornes réglées par l'hôte (`agent-sessions/delegation#FR-16`, `FR-17`, `FR-18`, `AC-12` à `AC-14`).
+
+Owns:
+  ./watch.rs
+
+References:
+  ./watcher.sdd
+  ./sources.sdd
+  ./module.sdd
+  ../clock.sdd
+
+Exposes:
+  @WatchSettings
+  @watch_module
+
+Accepts:
+  @WatchSettings::default : tours automatiques refusés, 20 watchers, 20 minuteurs, période minimale de 60 secondes, 2 000 caractères par prédicat et par texte, aucune source en plus des fournies.
+  @WatchSettings : `#[non_exhaustive]`, `Clone`, `Debug`, `PartialEq` ; chaînés par valeur `allow_turn_launch(bool)`, `max_watchers(usize)`, `max_timers(usize)`, `min_period(Duration)`, `max_text_chars(usize)`, `source(nom)` (cumulatif : un nom de source que l'hôte alimente) ; un accesseur par réglage.
+  @watch_module : la preuve @MainAgent (consommée, comme par @delegate_module), le @WatcherSet partagé, le @TimerSource partagé, une @Clock partagée et les @WatchSettings ; rend le @rhai::Module `watch`.
+
+Returns:
+  `on(id, source, predicate, text)` : pose un watcher d'action @WatcherAction::Inject.
+  `launch_on(id, source, predicate, text)` : pose un watcher d'action @WatcherAction::LaunchTurn ; **la fonction n'existe dans le module que si** `allow_turn_launch` est vrai.
+  `after(id, seconds)` : pose un minuteur à échéance à l'instant de l'horloge plus `seconds`. `every(id, seconds)` : pose un minuteur périodique dont le premier déclenchement est l'instant de l'horloge plus la période.
+  `list()` : rend `#{watchers: [...], timers: [...]}`, les formes persistées de @WatcherSet::to_values et de @TimerSource::to_values converties en valeurs Rhai.
+  `remove(id)` : retire un watcher ; `remove_timer(id)` : retire un minuteur ; chacun rend vrai si quelque chose a été retiré, faux sinon. Tout watcher ou minuteur de la session se retire, y compris posé par l'hôte.
+  Les autres fonctions rendent `()`.
+
+Raises:
+  Erreurs d'exécution Rhai à texte anglais **fixe**, sans aucune valeur fournie par le script : identifiant vide ou de plus de 64 caractères ; identifiant déjà pris ; source inconnue (ni l'une des @BUILTIN_SOURCES ni déclarée) ; prédicat qui n'est pas une expression valide ; prédicat ou texte de plus de `max_text_chars` caractères ; nombre maximal atteint ; délai inférieur à une seconde ; période inférieure à `min_period` ; instant hors bornes ; verrou empoisonné.
+
+Must:
+  Un refus ne pose rien et ne retire rien.
+  Les bornes de nombre comptent **tout** ce que la collection porte (restauré ou posé par l'hôte compris). La vérification et l'ajout se font sous un même verrou du module : deux scripts concurrents ne dépassent pas la borne. Les ajouts directs de l'hôte ne sont pas bornés.
+  Le prédicat est validé par @Watcher::new et n'est **jamais évalué** ici.
+  Chaque fonction est enregistrée avec les noms de ses paramètres et une documentation lisible par l'introspection du pad ; celles de `after` et `every` disent qu'un minuteur seul ne notifie rien et qu'un watcher sur la source `timer`, de prédicat `event.data.id == "<id>"`, doit le capter.
+  Aucune E/S, aucune tâche, aucun runtime requis : les fonctions sont synchrones. Le temps vient de la @Clock.
+  Ni un sous-agent ni l'agent de configuration n'ont le module : la preuve @MainAgent est le seul chemin (`agent-sessions/delegation#FR-16`).
+
+Depends on:
+  ./watcher.sdd
+  ./sources.sdd
+  ./module.sdd
+  ./error.sdd
+  ../clock.sdd
+  rhai
+
+Scenario: poser un watcher et un minuteur
+  Given un module sur des collections vides et une horloge à `t0`
+  When un script appelle `watch::on("w1", "timer", "event.data.id == \"t1\"", "Point")` puis `watch::after("t1", 120)`
+  Then le @WatcherSet porte `w1`, le @TimerSource porte `t1` à `t0` + 120 s, et `watch::list()` rend les deux
+
+Scenario: à l'échéance la notification est injectée
+  Given les mêmes poses, le @TimerSource rattaché à un @EventHub
+  When le minuteur est avancé à `t0` + 120 s et les événements évalués par le @WatcherSet
+  Then une notification `Inject` portant « Point » est rendue
+
+Scenario: sans autorisation, launch_on n'existe pas
+  Given un module aux réglages par défaut
+  When un script appelle `watch::launch_on("w1", "timer", "true", "Point")`
+  Then le script échoue (fonction inconnue) et le @WatcherSet est vide
+
+Scenario: avec autorisation, le watcher demande un tour
+  Given un module avec `allow_turn_launch(true)`
+  When `launch_on` pose un watcher et qu'un événement l'accepte
+  Then l'évaluation rend une demande de tour avec le texte
+
+Scenario: chaque borne refuse sans rien poser
+  Given un module réglé à 1 watcher, 1 minuteur, 60 s et 10 caractères, déjà plein d'un watcher posé par l'hôte
+  When un script tente un second watcher, un second minuteur, `every("t", 59)`, `after("t", 0)`, un texte de 11 caractères, un prédicat de 11 caractères, un identifiant de 65 caractères, un identifiant vide et la source `inconnue`
+  Then chaque appel échoue par un texte fixe qui ne contient aucune de ces valeurs et les collections ne changent pas
+
+Scenario: les bornes de l'hôte sont celles appliquées
+  Given un module avec `min_period` d'une seconde et la source `forge` déclarée
+  When `every("t", 5)` et `on("w", "forge", "true", "x")` sont appelés
+  Then les deux sont posés
+
+Scenario: retirer
+  Given un watcher `w1` et un minuteur `t1`
+  When `remove("w1")`, `remove("w1")`, `remove_timer("t1")` sont appelés
+  Then vrai, faux, vrai
+
+Scenario: un doublon est refusé
+  Given un watcher `w1`
+  When `on("w1", ...)` est appelée de nouveau
+  Then le script échoue et le watcher d'origine est inchangé
+
+Scenario: les fonctions sont documentées
+  Given le module monté dans un pad
+  When `functions("watch")` est lue
+  Then chaque fonction a sa documentation, et celle de `after` nomme la source `timer`
+
+Tasks:
+  [ ] #1 Tests des Scenarios vus échouer, puis ./watch.rs ; déclaration dans ./mod.rs et ré-export de @WatchSettings et @watch_module dans ../lib.rs.
+
+Done when:
+  Les Scenarios sont verts et `scripts/check` complet passe.

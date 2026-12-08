@@ -13,6 +13,7 @@ Structure:
   ./result.rs: résultat structuré d'un sous-agent, validation JSON Schema, corrections
   ./run.rs: registre des runs de sous-agents, handles, annulation propagée, reprise
   ./module.rs: modules Rhai `delegate` et `result`
+  ./watch.rs: module Rhai `watch` de l'agent principal (armement des watchers et minuteurs)
 
 Owns:
   ./mod.rs
@@ -31,6 +32,7 @@ References:
   ./result.sdd
   ./run.sdd
   ./module.sdd
+  ./watch.sdd
 
 Must:
   Ne réaliser aucune E/S propre : le décompte partagé, les sources d'événements externes et le lancement d'un sous-agent sont des traits que l'hôte implémente ; le temps passe par @Clock ; aucune minuterie ni tâche de fond n'est démarrée sans l'hôte (il appelle `tick`).
