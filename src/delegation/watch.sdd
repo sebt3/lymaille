@@ -18,7 +18,7 @@ Exposes:
 
 Accepts:
   @WatchSettings::default : tours automatiques refusés, 20 watchers, 20 minuteurs, période minimale de 60 secondes, 2 000 caractères par prédicat et par texte, aucune source en plus des fournies.
-  @WatchSettings : `#[non_exhaustive]`, `Clone`, `Debug`, `PartialEq` ; chaînés par valeur `allow_turn_launch(bool)`, `max_watchers(usize)`, `max_timers(usize)`, `min_period(Duration)`, `max_text_chars(usize)`, `source(nom)` (cumulatif : un nom de source que l'hôte alimente) ; un accesseur par réglage.
+  @WatchSettings : `#[non_exhaustive]`, `Clone`, `Debug`, `PartialEq` ; chaînés par valeur `allow_turn_launch(bool)`, `max_watchers(usize)`, `max_timers(usize)`, `min_period(Duration)`, `max_text_chars(usize)`, `source(nom)` (cumulatif : un nom de source que l'hôte alimente) ; un accesseur par réglage, nommés `turn_launch_allowed`, `watcher_limit`, `timer_limit`, `minimum_period`, `text_char_limit` et `sources` (Rust interdit de reprendre le nom du chaîné).
   @watch_module : la preuve @MainAgent (consommée, comme par @delegate_module), le @WatcherSet partagé, le @TimerSource partagé, une @Clock partagée et les @WatchSettings ; rend le @rhai::Module `watch`.
 
 Returns:
@@ -30,7 +30,7 @@ Returns:
   Les autres fonctions rendent `()`.
 
 Raises:
-  Erreurs d'exécution Rhai à texte anglais **fixe**, sans aucune valeur fournie par le script : identifiant vide ou de plus de 64 caractères ; identifiant déjà pris ; source inconnue (ni l'une des @BUILTIN_SOURCES ni déclarée) ; prédicat qui n'est pas une expression valide ; prédicat ou texte de plus de `max_text_chars` caractères ; nombre maximal atteint ; délai inférieur à une seconde ; période inférieure à `min_period` ; instant hors bornes ; verrou empoisonné.
+  Erreurs d'exécution Rhai à texte anglais **fixe**, sans aucune valeur fournie par le script : identifiant vide ou de plus de 64 caractères ; identifiant déjà pris ; source inconnue (ni l'une des @BUILTIN_SOURCES ni déclarée) ; prédicat qui n'est pas une expression valide ; prédicat ou texte de plus de `max_text_chars` caractères ; nombre maximal atteint ; délai inférieur à une seconde ; période inférieure à `min_period` ; instant hors bornes (tout instant ou période au-delà de `i64::MAX` millisecondes, pour que `list()` reste en entiers) ; verrou empoisonné.
 
 Must:
   Un refus ne pose rien et ne retire rien.
@@ -77,6 +77,11 @@ Scenario: les bornes de l'hôte sont celles appliquées
   Given un module avec `min_period` d'une seconde et la source `forge` déclarée
   When `every("t", 5)` et `on("w", "forge", "true", "x")` sont appelés
   Then les deux sont posés
+
+Scenario: un instant au-delà des entiers est refusé
+  Given un module et une horloge à `t0`
+  When `after("t", s)` et `every("u", s)` sont appelés avec `s` tel que `t0` + `s` dépasse `i64::MAX` millisecondes
+  Then les deux échouent par le texte « hors bornes » et rien n'est posé
 
 Scenario: retirer
   Given un watcher `w1` et un minuteur `t1`
